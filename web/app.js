@@ -2241,6 +2241,21 @@ function renderReader() {
     charName: archive.charName || 'Character',
   };
 
+  const formatFloorTimestamp = (raw) => {
+    if (raw === null || raw === undefined) return '';
+    const str = String(raw).trim();
+    if (!str) return '';
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(str)) return str;
+    const d = new Date(str);
+    if (Number.isNaN(d.getTime())) return str;
+    const yy = String(d.getFullYear()).slice(-2);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const min = String(d.getMinutes()).padStart(2, '0');
+    return `${yy}-${mm}-${dd} ${hh}:${min}`;
+  };
+
   visibleFloors.forEach((floor, idx) => {
     const card = document.createElement('div');
     card.className = `floor-card ${floor.is_user ? 'is-user' : 'is-ai'}`;
@@ -2250,26 +2265,49 @@ function renderReader() {
     const swipeIdx = Math.min(Math.max(0, floor.swipe_id || 0), swipes.length - 1);
     const rawFloorText = swipes[swipeIdx] ?? floor.mes ?? '';
 
+    const speakerName = floor.name || (floor.is_user ? macroCtx.userName : macroCtx.charName);
+    const formattedDate = formatFloorTimestamp(floor.send_date);
+
     const swipeHtml = swipes.length > 1
       ? `<span class="swipe-nav">
-           <button type="button" class="icon-btn" data-act="prev-swipe" title="上一分支">‹</button>
+           <button type="button" class="icon-btn" data-act="prev-swipe" title="上一分支" aria-label="上一分支">‹</button>
            <span>${swipeIdx + 1}/${swipes.length}</span>
-           <button type="button" class="icon-btn" data-act="next-swipe" title="下一分支">›</button>
+           <button type="button" class="icon-btn" data-act="next-swipe" title="下一分支" aria-label="下一分支">›</button>
          </span>`
       : '';
 
     card.innerHTML = `
       <div class="floor-header">
         <div class="floor-author">
-          <span class="floor-num">#${idx + 1}</span>
-          <span>${escapeHtml(floor.name || (floor.is_user ? macroCtx.userName : macroCtx.charName))}</span>
-          ${floor.send_date ? `<span style="color:var(--text-muted); font-weight:400; font-size:11px;">${escapeHtml(floor.send_date)}</span>` : ''}
+          <div class="floor-author-row">
+            <span class="floor-num">#${idx + 1}</span>
+            <span class="floor-speaker">${escapeHtml(speakerName)}</span>
+          </div>
+          ${formattedDate ? `<span class="floor-time">${escapeHtml(formattedDate)}</span>` : ''}
         </div>
         <div class="floor-controls">
           ${swipeHtml}
-          <button type="button" class="icon-btn floor-copy-btn" data-act="copy-floor" title="复制本楼正文（自动忽略前端卡片与折叠源码）">复制</button>
-          <button type="button" class="icon-btn" data-act="view-raw" title="查看/编辑本楼原始文本">原文/编辑</button>
-          <button type="button" class="icon-btn" data-act="del-floor" title="删除本楼">删除</button>
+          <button type="button" class="icon-btn floor-action-btn floor-copy-btn" data-act="copy-floor" title="复制本楼正文（自动忽略前端卡片与折叠源码）" aria-label="复制本楼正文">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn floor-action-btn floor-edit-btn" data-act="view-raw" title="查看/编辑本楼原始文本" aria-label="查看或编辑本楼原始文本">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn floor-action-btn floor-del-btn" data-act="del-floor" title="删除本楼" aria-label="删除本楼">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+          </button>
         </div>
       </div>
       <div class="floor-shadow-host"></div>
