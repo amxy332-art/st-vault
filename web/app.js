@@ -118,6 +118,55 @@ function syncIndependentBgLayer(layerEl, { bgImage, bgBrightness, bgBlur }) {
   }
 }
 
+function normalizeHexColor(raw) {
+  const s = String(raw || '').trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(s)) {
+    return `#${s[0]}${s[0]}${s[1]}${s[1]}${s[2]}${s[2]}`.toLowerCase();
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(s)) {
+    return `#${s.toLowerCase()}`;
+  }
+  return null;
+}
+
+function isLightHexColor(hex) {
+  const norm = normalizeHexColor(hex);
+  if (!norm) return false;
+  const r = parseInt(norm.slice(1, 3), 16);
+  const g = parseInt(norm.slice(3, 5), 16);
+  const b = parseInt(norm.slice(5, 7), 16);
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum >= 0.58;
+}
+
+function syncNativeSystemBarAppearance(overrideStyle = null, overrideBgImage = undefined) {
+  const isLightTheme = state?.settings?.theme === 'light';
+  let isLightBg = isLightTheme;
+
+  const isImmersive = document.body.classList.contains('immersive-reading');
+  if (isImmersive) {
+    const rs = overrideStyle ? Object.assign({}, DEFAULT_READER_STYLE, overrideStyle) : getReaderStyle();
+    const bgImage = overrideBgImage !== undefined ? (overrideBgImage || '') : (state?.readerBgImage || '');
+    if (bgImage) {
+      const bright = Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100;
+      isLightBg = bright >= 115 || (isLightTheme && bright >= 85);
+    } else if (rs.bgColor) {
+      isLightBg = isLightHexColor(rs.bgColor);
+    } else {
+      isLightBg = isLightTheme;
+    }
+  }
+
+  if (window.AndroidBridge) {
+    document.body.classList.add('is-native-android');
+    if (typeof window.AndroidBridge.setSystemBarAppearance === 'function') {
+      window.AndroidBridge.setSystemBarAppearance(Boolean(isLightBg));
+    } else if (typeof window.AndroidBridge.syncSystemBarTheme === 'function') {
+      window.AndroidBridge.syncSystemBarTheme(Boolean(isLightBg));
+    }
+  }
+}
+
 function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined) {
   const rs = overrideStyle ? Object.assign({}, DEFAULT_READER_STYLE, overrideStyle) : getReaderStyle();
   const bgImage = overrideBgImage !== undefined ? (overrideBgImage || '') : (state?.readerBgImage || '');
@@ -166,6 +215,7 @@ function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined
   // Apply brightness & blur ONLY to independent background layers (never foreground text!)
   syncIndependentBgLayer($('reader-bg-layer'), { bgImage, bgBrightness, bgBlur });
   syncIndependentBgLayer($('ap-preview-bg'), { bgImage, bgBrightness, bgBlur });
+  syncNativeSystemBarAppearance(rs, bgImage);
 
   const readout = $('reader-font-readout');
   if (readout) readout.textContent = `${fontSize}px`;
@@ -231,8 +281,10 @@ async function readAndOptimizeBgImage(file) {
 function openReaderAppearanceModal() {
   const initial = { ...getReaderStyle() };
   const initialBgImage = state?.readerBgImage || '';
+  const initialHideAvatars = Boolean(state?.settings?.hideCharacterAvatars);
   const draft = { ...initial };
   let draftBgImage = initialBgImage;
+  let draftHideAvatars = initialHideAvatars;
 
   const isLight = state?.settings?.theme === 'light';
   const defBg = isLight ? '#f6f3ec' : '#1c222d';
@@ -310,7 +362,8 @@ function openReaderAppearanceModal() {
           </div>
           <div class="appearance-color-row">
             <input type="color" id="ap-bg-color" class="appearance-color-input" value="${escapeHtml(draft.bgColor || defBg)}" />
-            <span class="appearance-val" id="ap-bg-val">${draft.bgColor ? escapeHtml(draft.bgColor) : '跟随主题默认'}</span>
+            <input type="text" id="ap-bg-hex" class="appearance-hex-input" maxlength="7" value="${escapeHtml((draft.bgColor || defBg).toUpperCase())}" placeholder="#EAE2E2" aria-label="背景纯色 Hex 色号" />
+            <span class="appearance-val" id="ap-bg-val">${draft.bgColor ? '自定义' : '跟随主题'}</span>
           </div>
           <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-top:2px;">
             <input type="checkbox" id="ap-paper-tex" ${draft.paperTexture ? 'checked' : ''} />
@@ -325,8 +378,19 @@ function openReaderAppearanceModal() {
           </div>
           <div class="appearance-color-row">
             <input type="color" id="ap-text-color" class="appearance-color-input" value="${escapeHtml(draft.textColor || defText)}" />
-            <span class="appearance-val" id="ap-text-val">${draft.textColor ? escapeHtml(draft.textColor) : '跟随主题默认'}</span>
+            <input type="text" id="ap-text-hex" class="appearance-hex-input" maxlength="7" value="${escapeHtml((draft.textColor || defText).toUpperCase())}" placeholder="#26231F" aria-label="字体颜色 Hex 色号" />
+            <span class="appearance-val" id="ap-text-val">${draft.textColor ? '自定义' : '跟随主题'}</span>
           </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>列表显示 · 隐藏角色头像</span>
+          </div>
+          <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; color:var(--text-primary); cursor:pointer; padding:4px 0;">
+            <input type="checkbox" id="ap-hide-avatars" ${draftHideAvatars ? 'checked' : ''} />
+            <span>开启后角色列表不渲染头像，紧凑左对齐</span>
+          </label>
         </div>
 
         <div class="appearance-item">
@@ -396,9 +460,11 @@ function openReaderAppearanceModal() {
       {
         label: '恢复默认纸质风',
         onClick: async () => {
+          state.settings.hideCharacterAvatars = false;
           await saveReaderBgImage(state, '');
           applyReaderAppearance({ ...DEFAULT_READER_STYLE }, '');
           await saveVaultState(state);
+          renderArchiveList();
           closeModal();
           showToast('已恢复默认纸质书阅读外观');
         },
@@ -406,7 +472,9 @@ function openReaderAppearanceModal() {
       {
         label: '取消',
         onClick: () => {
+          state.settings.hideCharacterAvatars = initialHideAvatars;
           applyReaderAppearance(initial, initialBgImage);
+          renderArchiveList();
           closeModal();
         },
       },
@@ -414,9 +482,11 @@ function openReaderAppearanceModal() {
         label: '保存外观设置',
         className: 'btn-primary',
         onClick: async () => {
+          state.settings.hideCharacterAvatars = Boolean(draftHideAvatars);
           await saveReaderBgImage(state, draftBgImage);
           applyReaderAppearance(draft, draftBgImage);
           await saveVaultState(state);
+          renderArchiveList();
           closeModal();
           showToast('已保存阅读外观与背景设置');
         },
@@ -438,7 +508,7 @@ function openReaderAppearanceModal() {
       }
     }
     if (status) {
-      status.textContent = draftBgImage ? '已启用自定义背景图' : '未设置（当前使用纯色背景）';
+      status.textContent = draftBgImage ? '已启用自定义背景图' : '未设置（当前使用预设/纯色）';
     }
     if (clearBtn) {
       clearBtn.disabled = !draftBgImage;
@@ -466,27 +536,39 @@ function openReaderAppearanceModal() {
         draft.textColor = '#2b2620';
         draft.paperTexture = true;
         $('ap-bg-color').value = '#f4efe4';
-        $('ap-bg-val').textContent = '#f4efe4';
+        $('ap-bg-hex').value = '#F4EFE4';
+        $('ap-bg-hex').classList.remove('invalid');
+        $('ap-bg-val').textContent = '自定义';
         $('ap-text-color').value = '#2b2620';
-        $('ap-text-val').textContent = '#2b2620';
+        $('ap-text-hex').value = '#2B2620';
+        $('ap-text-hex').classList.remove('invalid');
+        $('ap-text-val').textContent = '自定义';
         $('ap-paper-tex').checked = true;
       } else if (preset === 'night') {
         draft.bgColor = '#1c222d';
         draft.textColor = '#d6dce4';
         draft.paperTexture = false;
         $('ap-bg-color').value = '#1c222d';
-        $('ap-bg-val').textContent = '#1c222d';
+        $('ap-bg-hex').value = '#1C222D';
+        $('ap-bg-hex').classList.remove('invalid');
+        $('ap-bg-val').textContent = '自定义';
         $('ap-text-color').value = '#d6dce4';
-        $('ap-text-val').textContent = '#d6dce4';
+        $('ap-text-hex').value = '#D6DCE4';
+        $('ap-text-hex').classList.remove('invalid');
+        $('ap-text-val').textContent = '自定义';
         $('ap-paper-tex').checked = false;
       } else {
         draft.bgColor = '';
         draft.textColor = '';
         draft.paperTexture = true;
         $('ap-bg-color').value = defBg;
-        $('ap-bg-val').textContent = '跟随主题默认';
+        $('ap-bg-hex').value = defBg.toUpperCase();
+        $('ap-bg-hex').classList.remove('invalid');
+        $('ap-bg-val').textContent = '跟随主题';
         $('ap-text-color').value = defText;
-        $('ap-text-val').textContent = '跟随主题默认';
+        $('ap-text-hex').value = defText.toUpperCase();
+        $('ap-text-hex').classList.remove('invalid');
+        $('ap-text-val').textContent = '跟随主题';
         $('ap-paper-tex').checked = true;
       }
       syncBgThumbUi();
@@ -531,13 +613,29 @@ function openReaderAppearanceModal() {
 
   $('ap-bg-color').addEventListener('input', (e) => {
     draft.bgColor = e.target.value;
-    $('ap-bg-val').textContent = draft.bgColor;
+    $('ap-bg-hex').value = draft.bgColor.toUpperCase();
+    $('ap-bg-hex').classList.remove('invalid');
+    $('ap-bg-val').textContent = '自定义';
     syncLive();
+  });
+  $('ap-bg-hex').addEventListener('input', (e) => {
+    const norm = normalizeHexColor(e.target.value);
+    if (norm) {
+      e.target.classList.remove('invalid');
+      draft.bgColor = norm;
+      $('ap-bg-color').value = norm;
+      $('ap-bg-val').textContent = '自定义';
+      syncLive();
+    } else {
+      e.target.classList.toggle('invalid', e.target.value.trim().length > 0);
+    }
   });
   $('ap-bg-reset').addEventListener('click', () => {
     draft.bgColor = '';
     $('ap-bg-color').value = defBg;
-    $('ap-bg-val').textContent = '跟随主题默认';
+    $('ap-bg-hex').value = defBg.toUpperCase();
+    $('ap-bg-hex').classList.remove('invalid');
+    $('ap-bg-val').textContent = '跟随主题';
     syncLive();
   });
   $('ap-paper-tex').addEventListener('change', (e) => {
@@ -547,14 +645,36 @@ function openReaderAppearanceModal() {
 
   $('ap-text-color').addEventListener('input', (e) => {
     draft.textColor = e.target.value;
-    $('ap-text-val').textContent = draft.textColor;
+    $('ap-text-hex').value = draft.textColor.toUpperCase();
+    $('ap-text-hex').classList.remove('invalid');
+    $('ap-text-val').textContent = '自定义';
     syncLive();
+  });
+  $('ap-text-hex').addEventListener('input', (e) => {
+    const norm = normalizeHexColor(e.target.value);
+    if (norm) {
+      e.target.classList.remove('invalid');
+      draft.textColor = norm;
+      $('ap-text-color').value = norm;
+      $('ap-text-val').textContent = '自定义';
+      syncLive();
+    } else {
+      e.target.classList.toggle('invalid', e.target.value.trim().length > 0);
+    }
   });
   $('ap-text-reset').addEventListener('click', () => {
     draft.textColor = '';
     $('ap-text-color').value = defText;
-    $('ap-text-val').textContent = '跟随主题默认';
+    $('ap-text-hex').value = defText.toUpperCase();
+    $('ap-text-hex').classList.remove('invalid');
+    $('ap-text-val').textContent = '跟随主题';
     syncLive();
+  });
+
+  $('ap-hide-avatars').addEventListener('change', (e) => {
+    draftHideAvatars = e.target.checked;
+    state.settings.hideCharacterAvatars = draftHideAvatars;
+    renderArchiveList();
   });
 
   $('ap-quote-color').addEventListener('input', (e) => {
@@ -601,6 +721,7 @@ function openReaderAppearanceModal() {
 
 function setImmersiveMode(active) {
   document.body.classList.toggle('immersive-reading', Boolean(active));
+  syncNativeSystemBarAppearance();
 }
 
 function escapeHtml(str) {
@@ -679,10 +800,7 @@ function applyAppTheme(theme) {
   document.documentElement.setAttribute('data-theme', next);
   $('theme-label').textContent = next === 'light' ? '日间' : '夜间';
   state.settings.theme = next;
-  if (window.AndroidBridge && typeof window.AndroidBridge.syncSystemBarTheme === 'function') {
-    document.body.classList.add('is-native-android');
-    window.AndroidBridge.syncSystemBarTheme(next === 'light');
-  }
+  syncNativeSystemBarAppearance();
 }
 
 function switchMainView(targetViewId) {
@@ -910,11 +1028,14 @@ function renderArchiveList() {
       return;
     }
 
+    const hideAvatars = Boolean(state.settings?.hideCharacterAvatars);
     const charOnlyHtml = matchedCharOnly.map(c => `
       <article class="st-char-card ${c.pinned ? 'is-pinned' : ''}" data-search-char-id="${escapeHtml(c.id)}">
-        <div class="char-avatar-square">
-          ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml((c.name || '角').trim().charAt(0))}
-        </div>
+        ${hideAvatars ? '' : `
+          <div class="char-avatar-square">
+            ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml((c.name || '角').trim().charAt(0))}
+          </div>
+        `}
         <div class="st-char-main">
           <div class="st-char-name-row">
             <h3 class="st-char-name">${highlightPlainSnippet(c.name, rawQuery)}</h3>
@@ -1016,12 +1137,15 @@ function renderArchiveList() {
       const initial = (c.name || '角').trim().charAt(0);
       const isPinned = Boolean(c.pinned);
       const noteText = String(c.note || '').trim();
+      const hideAvatars = Boolean(state.settings?.hideCharacterAvatars);
 
       return `
         <article class="st-char-card ${isPinned ? 'is-pinned' : ''}" data-char-id="${escapeHtml(c.id)}">
-          <div class="char-avatar-square">
-            ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
-          </div>
+          ${hideAvatars ? '' : `
+            <div class="char-avatar-square">
+              ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
+            </div>
+          `}
           <div class="st-char-main">
             <div class="st-char-name-row">
               <h3 class="st-char-name">${escapeHtml(c.name)}</h3>

@@ -109,6 +109,7 @@ function createBaseSettings() {
     fallbackUserName: 'User',
     readerFontSize: 16,
     readerStyle: { ...DEFAULT_READER_STYLE },
+    hideCharacterAvatars: false,
     ungroupedRegexEnabled: {}, // { [scopeKey]: boolean } — non-destructive master switch for ungrouped rules
     opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
   };
