@@ -1,7 +1,8 @@
 /* ==========================================================================
    ST Vault — Dual-Mode Regex Pipeline & Shadow DOM Isolated CSS Renderer
    Supports SillyTavern /pattern/flags, {{user}}/{{char}} macros, trimStrings,
-   Surface (display-only) vs Direct (permanent) processing, and CSS isolation.
+   Surface (display-only) vs Direct (permanent) processing, balanced HTML card
+   preservation, Shadow DOM CSS selector adaptation, and CSS isolation.
    ========================================================================== */
 
 /**
@@ -156,7 +157,6 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
     if (item.mode === 'direct' || item.mode === 'surface') {
       mode = item.mode;
     } else if (item.markdownOnly === false && item.promptOnly === false) {
-      // Permanent edit script in ST when neither markdownOnly nor promptOnly is checked
       mode = 'surface';
     }
 
@@ -195,10 +195,95 @@ function sanitizeHtmlFragment(html) {
 }
 
 /**
- * Transform text outside HTML tags (dialogue highlighting, *action italics*, **bold**).
+ * Extract balanced top-level HTML container blocks (<div>, <table>, <section>, <details>,
+ * <svg>, etc.) into placeholders BEFORE Markdown/newline processing.
+ * This guarantees newlines inside complex HTML cards are NEVER converted into <br> or <p>,
+ * preserving flex/inline-flex/grid layouts and nested structures verbatim.
+ */
+const BLOCK_HTML_TAG_NAMES = new Set([
+  'div', 'table', 'section', 'article', 'aside', 'header', 'footer',
+  'nav', 'main', 'figure', 'figcaption', 'form', 'fieldset', 'details',
+  'ul', 'ol', 'dl', 'pre', 'svg', 'center', 'blockquote', 'iframe',
+]);
+
+function extractBalancedHtmlBlocks(src) {
+  const placeholders = [];
+  let out = '';
+  let i = 0;
+  const len = src.length;
+
+  while (i < len) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) {
+      out += src.slice(i);
+      break;
+    }
+
+    // Copy plain text before '<'
+    if (lt > i) {
+      out += src.slice(i, lt);
+      i = lt;
+    }
+
+    // Check if this is an opening block-level HTML tag
+    const openMatch = src.slice(i).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])[^>]*>/);
+    if (!openMatch) {
+      out += '<';
+      i += 1;
+      continue;
+    }
+
+    const tagName = openMatch[1].toLowerCase();
+    const isSelfClosing = openMatch[0].endsWith('/>');
+    if (!BLOCK_HTML_TAG_NAMES.has(tagName) || isSelfClosing) {
+      out += openMatch[0];
+      i += openMatch[0].length;
+      continue;
+    }
+
+    // Scan forward balancing nested occurrences of the same tagName
+    let depth = 1;
+    let cursor = i + openMatch[0].length;
+    const tagRe = new RegExp(`<(\\/)?${tagName}(?=[\\s/>])[^>]*>`, 'gi');
+    tagRe.lastIndex = cursor;
+
+    let endPos = -1;
+    let m;
+    while ((m = tagRe.exec(src)) !== null) {
+      const fullTag = m[0];
+      const isClosing = Boolean(m[1]);
+      const selfClosed = !isClosing && fullTag.endsWith('/>');
+      if (isClosing) {
+        depth -= 1;
+        if (depth === 0) {
+          endPos = tagRe.lastIndex;
+          break;
+        }
+      } else if (!selfClosed) {
+        depth += 1;
+      }
+    }
+
+    if (endPos !== -1) {
+      const blockHtml = src.slice(i, endPos);
+      const idx = placeholders.length;
+      placeholders.push(blockHtml);
+      out += `\n\n\u0000HTMLBLOCK_${idx}\u0000\n\n`;
+      i = endPos;
+    } else {
+      // Unclosed tag fallback: emit opening tag and continue safely
+      out += openMatch[0];
+      i += openMatch[0].length;
+    }
+  }
+
+  return { text: out, placeholders };
+}
+
+/**
+ * Transform prose text outside HTML tags (dialogue highlighting, *action italics*, **bold**).
  */
 function formatOutsideHtmlTags(htmlWithText) {
-  // Split by HTML tags so attributes inside <div class="..."> are never touched!
   const tokens = htmlWithText.split(/(<[^>]+>)/g);
   return tokens.map(token => {
     if (token.startsWith('<') && token.endsWith('>')) {
@@ -223,31 +308,36 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   let src = replaceMacros(processedText ?? '', macroCtx);
 
   // 1. Unwrap ```html ... ``` front-end status blocks commonly used by ST cards
-  src = src.replace(/```html\s*\n([\s\S]*?)```/gi, (_, innerHtml) => innerHtml);
+  src = src.replace(/```html\s*\r?\n?([\s\S]*?)```/gi, (_, innerHtml) => `\n\n${innerHtml}\n\n`);
 
   // 2. Preserve non-HTML fenced code blocks safely
   const codePlaceholders = [];
-  src = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  src = src.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
     const escaped = code
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
     const idx = codePlaceholders.length;
     codePlaceholders.push(`<pre class="st-codeblock" data-lang="${lang}"><code>${escaped}</code></pre>`);
-    return `\u0000CODEBLOCK_${idx}\u0000`;
+    return `\n\n\u0000CODEBLOCK_${idx}\u0000\n\n`;
   });
 
-  // 3. Extract inline <style>...</style> blocks BEFORE newline -> <br> formatting!
+  // 3. Extract inline <style>...</style> blocks BEFORE any HTML/Markdown formatting
   const extractedStyles = [];
   src = src.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_, cssBody) => {
     extractedStyles.push(cssBody);
     return '';
   });
 
-  // 4. Sanitize dangerous script attributes
+  // 4. Sanitize dangerous script tags and inline event handlers
   src = sanitizeHtmlFragment(src);
 
-  // 5. Markdown headings, blockquotes, horizontal rules (line-based)
+  // 5. Protect complete HTML block cards (<div>, <table>, <details>, <section>, etc.)
+  //    so Markdown and newline-to-<br> rules NEVER corrupt their internal structure!
+  const { text: proseWithPlaceholders, placeholders: htmlBlockPlaceholders } = extractBalancedHtmlBlocks(src);
+  src = proseWithPlaceholders;
+
+  // 6. Markdown headings, blockquotes, horizontal rules (strictly on prose outside HTML cards)
   src = src
     .replace(/^###\s+(.+)$/gm, '<h3>$1</h3>')
     .replace(/^##\s+(.+)$/gm, '<h2>$1</h2>')
@@ -255,24 +345,27 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
     .replace(/^>\s?(.+)$/gm, '<blockquote>$1</blockquote>')
     .replace(/^---$/gm, '<hr />');
 
-  // 6. Apply inline emphasis & dialogue quote highlighting strictly outside HTML tags
+  // 7. Apply inline emphasis & dialogue quote highlighting strictly on prose
   src = formatOutsideHtmlTags(src);
 
-  // 7. Smart paragraph/line-break handling that avoids inserting <br> inside block HTML tags
+  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK placeholders)
   const blocks = src.trim().split(/\n{2,}/);
   const htmlBlocks = blocks.map(block => {
     const trimmed = block.trim();
     if (!trimmed) return '';
-    // If block already starts with an HTML block element, don't wrap in <p> or force <br> between tag lines
-    if (/^<(div|table|details|section|article|aside|header|footer|ul|ol|blockquote|h[1-6]|hr|pre)\b/i.test(trimmed)) {
+    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK)_\d+\u0000$/.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^<(h[1-6]|hr|blockquote)\b/i.test(trimmed)) {
       return trimmed;
     }
     return `<p>${trimmed.replace(/\n/g, '<br />')}</p>`;
   });
 
-  let finalHtml = htmlBlocks.join('\n');
+  let finalHtml = htmlBlocks.filter(Boolean).join('\n');
 
-  // 8. Restore code blocks
+  // 9. Restore protected HTML cards and code blocks verbatim
+  finalHtml = finalHtml.replace(/\u0000HTMLBLOCK_(\d+)\u0000/g, (_, idx) => htmlBlockPlaceholders[Number(idx)] || '');
   finalHtml = finalHtml.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
 
   return {
@@ -281,44 +374,201 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   };
 }
 
+/* ==========================================================================
+   Shadow DOM CSS Compatibility Adapter
+   - Extracts & hoists @import rules (also mirrors to document.head for webfonts)
+   - Maps :root / html / body -> :host, and #chat / .mes_text / .mes -> .st-msg
+   - Preserves @keyframes, @media, @supports, @font-face, CSS vars, !important
+   ========================================================================== */
+
+const registeredHeadImports = new Set();
+
+function ensureDocumentHeadImports(importRules) {
+  if (!importRules.length || typeof document === 'undefined' || !document.head) return;
+  let styleEl = document.getElementById('st-vault-shadow-imports');
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'st-vault-shadow-imports';
+    document.head.appendChild(styleEl);
+  }
+  const toAppend = [];
+  for (const rule of importRules) {
+    const norm = rule.trim();
+    if (norm && !registeredHeadImports.has(norm)) {
+      registeredHeadImports.add(norm);
+      toAppend.push(norm);
+    }
+  }
+  if (toAppend.length > 0) {
+    styleEl.textContent += (styleEl.textContent ? '\n' : '') + toAppend.join('\n');
+  }
+}
+
+function rewriteSelectorList(selectorText) {
+  return selectorText
+    .split(',')
+    .map(part => {
+      let s = part.trim();
+      if (!s) return s;
+      // Map :root, html, body -> :host (only as standalone selector tokens)
+      s = s.replace(/(?<![.#\w-]):root(?![\w-])/g, ':host');
+      s = s.replace(/(?<![.#\w-:])(?:html|body)(?![\w-])/gi, ':host');
+      // Map SillyTavern container selectors -> .st-msg
+      s = s.replace(/(?<![\w-])#chat(?![\w-])/g, '.st-msg');
+      s = s.replace(/(?<![\w-])\.(?:mes_text|mes_block|mes)(?![\w-])/g, '.st-msg');
+      // Deduplicate accidental ".st-msg .st-msg" from "#chat .mes_text"
+      s = s.replace(/(\.st-msg)(\s+\.st-msg)+/g, '$1');
+      // Handle ":host .st-msg" cleanly (still valid in Shadow DOM!)
+      return s;
+    })
+    .join(', ');
+}
+
+/**
+ * Rewrite CSS selector headers for Shadow DOM compatibility while leaving
+ * declaration bodies, @keyframes, @font-face, strings, comments, and !important untouched.
+ */
+export function adaptCssForShadowDom(rawCss) {
+  if (!rawCss || typeof rawCss !== 'string') {
+    return { css: '', imports: [] };
+  }
+
+  // 1. Extract @import rules so they can be hoisted cleanly
+  const imports = [];
+  const withoutImports = rawCss.replace(/@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;]*;/gi, (match) => {
+    imports.push(match.trim());
+    return '';
+  });
+
+  // 2. Walk CSS structure, rewriting only selector headers (not inside declarations or @keyframes/@font-face)
+  let out = '';
+  let buf = '';
+  let i = 0;
+  const len = withoutImports.length;
+  // Stack entries: 'rule' (inside {declarations}), 'at-nest' (@media/@supports/@layer), 'at-raw' (@keyframes/@font-face)
+  const blockStack = [];
+
+  const currentContext = () => blockStack[blockStack.length - 1] || 'top';
+
+  while (i < len) {
+    const ch = withoutImports[i];
+
+    // Preserve comments verbatim
+    if (ch === '/' && withoutImports[i + 1] === '*') {
+      const end = withoutImports.indexOf('*/', i + 2);
+      const comment = end === -1 ? withoutImports.slice(i) : withoutImports.slice(i, end + 2);
+      buf += comment;
+      i = end === -1 ? len : end + 2;
+      continue;
+    }
+
+    // Preserve quoted strings verbatim
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (withoutImports[j] === '\\') { j += 2; continue; }
+        if (withoutImports[j] === quote) { j += 1; break; }
+        j += 1;
+      }
+      buf += withoutImports.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    if (ch === '{') {
+      const ctx = currentContext();
+      if (ctx === 'top' || ctx === 'at-nest') {
+        const header = buf.trim();
+        if (/^@(?:media|supports|layer|container|document)\b/i.test(header)) {
+          out += buf + '{';
+          blockStack.push('at-nest');
+        } else if (/^@(?:(?:-webkit-|-moz-)?keyframes|font-face|page|property)\b/i.test(header)) {
+          out += buf + '{';
+          blockStack.push('at-raw');
+        } else {
+          // Normal CSS rule selector header -> adapt for Shadow DOM
+          const leadingWs = buf.match(/^\s*/)?.[0] || '';
+          const trailingWs = buf.match(/\s*$/)?.[0] || '';
+          out += leadingWs + rewriteSelectorList(header) + trailingWs + '{';
+          blockStack.push('rule');
+        }
+      } else {
+        out += buf + '{';
+        blockStack.push(ctx);
+      }
+      buf = '';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      out += buf + '}';
+      buf = '';
+      blockStack.pop();
+      i += 1;
+      continue;
+    }
+
+    buf += ch;
+    i += 1;
+  }
+
+  out += buf;
+  return { css: out, imports };
+}
+
 const BASE_SHADOW_RESET = `
 :host {
   display: block;
-  color: var(--text-primary, #efece6);
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
-  font-size: var(--reader-font-size, 15px);
-  line-height: 1.75;
+  overflow: visible;
+  color: var(--reader-text-color, var(--text-primary, #d6dce4));
+  font-family: var(--reader-font-family, "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", Georgia, serif);
+  font-size: var(--reader-font-size, 16px);
+  line-height: var(--reader-line-height, 1.85);
   word-break: break-word;
 }
 *, *::before, *::after { box-sizing: border-box; }
-.st-msg > p { margin: 0 0 0.85em; }
-.st-msg > p:last-child { margin-bottom: 0; }
-.st-msg img { max-width: 100%; height: auto; border-radius: 8px; }
-.st-msg pre.st-codeblock {
-  background: rgba(0, 0, 0, 0.28);
+.st-msg {
+  overflow: visible;
+}
+:where(.st-msg > p) {
+  margin: 0 0 var(--reader-para-gap, 0.95em);
+}
+:where(.st-msg > p:last-child) {
+  margin-bottom: 0;
+}
+:where(.st-msg img) {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+:where(.st-msg pre.st-codeblock) {
+  background: rgba(0, 0, 0, 0.24);
   padding: 10px 12px;
   border-radius: 6px;
   overflow-x: auto;
   font-size: 12.5px;
+  line-height: 1.55;
 }
-.st-msg blockquote {
+:where(.st-msg blockquote) {
   margin: 0.7em 0;
   padding: 6px 12px;
-  border-left: 3px solid var(--accent, #df8c49);
+  border-left: 3px solid var(--reader-quote-color, var(--accent, #b5544b));
   background: rgba(128, 128, 128, 0.08);
   border-radius: 0 6px 6px 0;
 }
 mark.st-search-mark {
-  background: rgba(235, 168, 72, 0.34);
+  background: rgba(215, 152, 72, 0.34);
   color: inherit;
   padding: 0 2px;
   border-radius: 3px;
 }
 mark.st-search-mark.active {
-  background: #df8c49;
-  color: #16181d;
+  background: var(--accent, #b86b42);
+  color: #ffffff;
   font-weight: 650;
-  box-shadow: 0 0 0 2px rgba(223, 140, 73, 0.4);
+  box-shadow: 0 0 0 2px rgba(184, 107, 66, 0.35);
 }
 `;
 
@@ -378,11 +628,26 @@ export function highlightShadowMatches(hostEl, query) {
 export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss = '', archiveCss = '', highlightQuery = '' }) {
   if (!hostEl) return [];
   const shadow = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
+
+  const adaptedGlobal = adaptCssForShadowDom(globalCss || '');
+  const adaptedArchive = adaptCssForShadowDom(archiveCss || '');
+  const adaptedExtracted = adaptCssForShadowDom(extractedStyles || '');
+
+  const allImports = [
+    ...adaptedGlobal.imports,
+    ...adaptedArchive.imports,
+    ...adaptedExtracted.imports,
+  ];
+  ensureDocumentHeadImports(allImports);
+
+  const importBlock = allImports.length > 0 ? `<style>${allImports.join('\n')}</style>` : '';
+
   shadow.innerHTML = `
+    ${importBlock}
     <style>${BASE_SHADOW_RESET}</style>
-    <style>${globalCss || ''}</style>
-    ${archiveCss ? `<style>${archiveCss}</style>` : ''}
-    ${extractedStyles ? `<style>${extractedStyles}</style>` : ''}
+    ${adaptedGlobal.css ? `<style>${adaptedGlobal.css}</style>` : ''}
+    ${adaptedArchive.css ? `<style>${adaptedArchive.css}</style>` : ''}
+    ${adaptedExtracted.css ? `<style>${adaptedExtracted.css}</style>` : ''}
     <div class="st-msg">${html}</div>
   `;
   return highlightQuery ? highlightShadowMatches(hostEl, highlightQuery) : [];

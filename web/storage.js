@@ -74,16 +74,29 @@ function normalizeCharacter(charObj) {
   };
 }
 
+export const DEFAULT_READER_STYLE = {
+  bgColor: '',          // '' = follow theme default (warm paper / night slate-blue)
+  paperTexture: true,   // subtle paper grain texture
+  textColor: '',        // '' = follow theme ink default
+  quoteColor: '',       // '' = follow theme crimson/brick default
+  fontFamily: 'serif',  // 'serif' | 'sans' | 'system'
+  fontSize: 16,         // 12..26 px
+  lineHeight: 1.85,     // 1.4..2.4
+  paraSpacing: 0.95,    // 0.3..2.0 em
+  pagePaddingX: 20,     // 8..48 px
+};
+
 function createBaseSettings() {
   return {
-    theme: 'dark',
+    theme: 'light',
     surfaceEnabled: true,
     viewMode: 'floor',
     defaultCssThemeId: 'css_tavern_warm',
     autoDirectOnImport: false,
     defaultImportFolder: DEFAULT_GROUP_NAME,
     fallbackUserName: 'User',
-    readerFontSize: 15,
+    readerFontSize: 16,
+    readerStyle: { ...DEFAULT_READER_STYLE },
     opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
   };
 }

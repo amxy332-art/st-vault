@@ -11,6 +11,7 @@ import {
 import { SANDBOX_SAMPLE_TEXT } from './presets.js';
 import {
   DEFAULT_GROUP_NAME,
+  DEFAULT_READER_STYLE,
   loadVaultState,
   saveVaultState,
   downloadTextFile,
@@ -76,12 +77,264 @@ function syncOpsDrawerUi() {
   }
 }
 
-function applyReaderFontSize(px) {
-  const clamped = Math.min(24, Math.max(12, Number(px) || 15));
-  state.settings.readerFontSize = clamped;
-  document.documentElement.style.setProperty('--reader-font-size', `${clamped}px`);
+const FONT_FAMILY_MAP = {
+  serif: '"Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", Georgia, serif',
+  sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+  system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+};
+
+function getReaderStyle() {
+  const raw = state?.settings?.readerStyle || {};
+  const merged = Object.assign({}, DEFAULT_READER_STYLE, raw);
+  if (typeof raw.fontSize !== 'number' && typeof state?.settings?.readerFontSize === 'number') {
+    merged.fontSize = state.settings.readerFontSize;
+  }
+  return merged;
+}
+
+function applyReaderAppearance(overrideStyle = null) {
+  const rs = overrideStyle ? Object.assign({}, DEFAULT_READER_STYLE, overrideStyle) : getReaderStyle();
+  if (state?.settings) {
+    state.settings.readerStyle = rs;
+    state.settings.readerFontSize = rs.fontSize;
+  }
+
+  const root = document.documentElement.style;
+  const fontSize = Math.min(26, Math.max(12, Number(rs.fontSize) || 16));
+  const lineHeight = Math.min(2.4, Math.max(1.4, Number(rs.lineHeight) || 1.85));
+  const paraSpacing = Math.min(2.0, Math.max(0.3, Number(rs.paraSpacing) || 0.95));
+  const pagePaddingX = Math.min(48, Math.max(8, Number(rs.pagePaddingX) || 20));
+  const fontStack = FONT_FAMILY_MAP[rs.fontFamily] || FONT_FAMILY_MAP.serif;
+
+  root.setProperty('--reader-font-family', fontStack);
+  root.setProperty('--reader-font-size', `${fontSize}px`);
+  root.setProperty('--reader-line-height', String(lineHeight));
+  root.setProperty('--reader-para-gap', `${paraSpacing}em`);
+  root.setProperty('--reader-page-px', `${pagePaddingX}px`);
+
+  if (rs.bgColor) root.setProperty('--reader-bg-custom', rs.bgColor);
+  else root.removeProperty('--reader-bg-custom');
+
+  if (rs.textColor) root.setProperty('--reader-text-custom', rs.textColor);
+  else root.removeProperty('--reader-text-custom');
+
+  if (rs.quoteColor) root.setProperty('--reader-quote-custom', rs.quoteColor);
+  else root.removeProperty('--reader-quote-custom');
+
+  document.body.classList.toggle('reader-paper-texture', Boolean(rs.paperTexture));
+
   const readout = $('reader-font-readout');
-  if (readout) readout.textContent = `${clamped}px`;
+  if (readout) readout.textContent = `${fontSize}px`;
+}
+
+function applyReaderFontSize(px) {
+  const clamped = Math.min(26, Math.max(12, Number(px) || 16));
+  const rs = getReaderStyle();
+  rs.fontSize = clamped;
+  applyReaderAppearance(rs);
+}
+
+function openReaderAppearanceModal() {
+  const initial = { ...getReaderStyle() };
+  const draft = { ...initial };
+  const isLight = state?.settings?.theme === 'light';
+  const defBg = isLight ? '#f6f3ec' : '#1c222d';
+  const defText = isLight ? '#26231f' : '#d6dce4';
+  const defQuote = isLight ? '#9c3d38' : '#c97d76';
+
+  openModal({
+    title: '阅读外观可视化自定义',
+    bodyHtml: `
+      <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
+        无需编写 CSS 代码，拖动滑块或选色即可实时预览阅读效果；自定义背景/字色留空时自动跟随日间纸质风 / 夜间护眼蓝灰配色。
+      </p>
+      <div class="appearance-grid">
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文背景色</span>
+            <button type="button" class="btn btn-sm" id="ap-bg-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-bg-color" class="appearance-color-input" value="${escapeHtml(draft.bgColor || defBg)}" />
+            <span class="appearance-val" id="ap-bg-val">${draft.bgColor ? escapeHtml(draft.bgColor) : '跟随主题默认'}</span>
+          </div>
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-top:2px;">
+            <input type="checkbox" id="ap-paper-tex" ${draft.paperTexture ? 'checked' : ''} />
+            <span>开启细微纸纹质感</span>
+          </label>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文文字颜色</span>
+            <button type="button" class="btn btn-sm" id="ap-text-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-text-color" class="appearance-color-input" value="${escapeHtml(draft.textColor || defText)}" />
+            <span class="appearance-val" id="ap-text-val">${draft.textColor ? escapeHtml(draft.textColor) : '跟随主题默认'}</span>
+          </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>引号对话高亮色</span>
+            <button type="button" class="btn btn-sm" id="ap-quote-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-quote-color" class="appearance-color-input" value="${escapeHtml(draft.quoteColor || defQuote)}" />
+            <span class="appearance-val" id="ap-quote-val">${draft.quoteColor ? escapeHtml(draft.quoteColor) : '暗绯红 / 砖红默认'}</span>
+          </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文字体族</span>
+          </div>
+          <select id="ap-font-family" class="select-field" style="padding:6px 8px; font-size:12.5px;">
+            <option value="serif" ${draft.fontFamily === 'serif' ? 'selected' : ''}>纸质书衬线体 (Serif)</option>
+            <option value="sans" ${draft.fontFamily === 'sans' ? 'selected' : ''}>现代无衬线体 (Sans)</option>
+            <option value="system" ${draft.fontFamily === 'system' ? 'selected' : ''}>系统默认字体 (System)</option>
+          </select>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文字号</span>
+            <span class="appearance-val" id="ap-size-val">${draft.fontSize}px</span>
+          </div>
+          <input type="range" id="ap-font-size" class="appearance-range" min="12" max="24" step="1" value="${draft.fontSize}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>行高 (Line Height)</span>
+            <span class="appearance-val" id="ap-lh-val">${Number(draft.lineHeight).toFixed(2)}</span>
+          </div>
+          <input type="range" id="ap-line-height" class="appearance-range" min="1.4" max="2.4" step="0.05" value="${draft.lineHeight}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>段落间距</span>
+            <span class="appearance-val" id="ap-para-val">${Number(draft.paraSpacing).toFixed(2)}em</span>
+          </div>
+          <input type="range" id="ap-para-spacing" class="appearance-range" min="0.3" max="2.0" step="0.05" value="${draft.paraSpacing}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>页面左右边距</span>
+            <span class="appearance-val" id="ap-pad-val">${draft.pagePaddingX}px</span>
+          </div>
+          <input type="range" id="ap-page-pad" class="appearance-range" min="8" max="48" step="2" value="${draft.pagePaddingX}" />
+        </div>
+      </div>
+
+      <div class="appearance-preview-card">
+        <p>雨丝在旧书店的木格窗外轻轻滑落，台灯投下一圈克制而温润的光晕。</p>
+        <p><span class="pv-quote">“坐下喝杯热茶吧，这些记录我替你妥善收好了。”</span>她将那本线装册子轻轻推过桌沿。</p>
+      </div>
+    `,
+    footerButtons: [
+      {
+        label: '恢复默认纸质风',
+        onClick: async () => {
+          applyReaderAppearance({ ...DEFAULT_READER_STYLE });
+          await saveVaultState(state);
+          closeModal();
+          showToast('已恢复默认纸质书阅读外观');
+        },
+      },
+      {
+        label: '取消',
+        onClick: () => {
+          applyReaderAppearance(initial);
+          closeModal();
+        },
+      },
+      {
+        label: '保存外观设置',
+        className: 'btn-primary',
+        onClick: async () => {
+          applyReaderAppearance(draft);
+          await saveVaultState(state);
+          closeModal();
+          showToast('已保存阅读外观设置');
+        },
+      },
+    ],
+  });
+
+  const syncLive = () => applyReaderAppearance(draft);
+
+  $('ap-bg-color').addEventListener('input', (e) => {
+    draft.bgColor = e.target.value;
+    $('ap-bg-val').textContent = draft.bgColor;
+    syncLive();
+  });
+  $('ap-bg-reset').addEventListener('click', () => {
+    draft.bgColor = '';
+    $('ap-bg-color').value = defBg;
+    $('ap-bg-val').textContent = '跟随主题默认';
+    syncLive();
+  });
+  $('ap-paper-tex').addEventListener('change', (e) => {
+    draft.paperTexture = e.target.checked;
+    syncLive();
+  });
+
+  $('ap-text-color').addEventListener('input', (e) => {
+    draft.textColor = e.target.value;
+    $('ap-text-val').textContent = draft.textColor;
+    syncLive();
+  });
+  $('ap-text-reset').addEventListener('click', () => {
+    draft.textColor = '';
+    $('ap-text-color').value = defText;
+    $('ap-text-val').textContent = '跟随主题默认';
+    syncLive();
+  });
+
+  $('ap-quote-color').addEventListener('input', (e) => {
+    draft.quoteColor = e.target.value;
+    $('ap-quote-val').textContent = draft.quoteColor;
+    syncLive();
+  });
+  $('ap-quote-reset').addEventListener('click', () => {
+    draft.quoteColor = '';
+    $('ap-quote-color').value = defQuote;
+    $('ap-quote-val').textContent = '暗绯红 / 砖红默认';
+    syncLive();
+  });
+
+  $('ap-font-family').addEventListener('change', (e) => {
+    draft.fontFamily = e.target.value;
+    syncLive();
+  });
+
+  $('ap-font-size').addEventListener('input', (e) => {
+    draft.fontSize = Number(e.target.value);
+    $('ap-size-val').textContent = `${draft.fontSize}px`;
+    syncLive();
+  });
+
+  $('ap-line-height').addEventListener('input', (e) => {
+    draft.lineHeight = Number(e.target.value);
+    $('ap-lh-val').textContent = draft.lineHeight.toFixed(2);
+    syncLive();
+  });
+
+  $('ap-para-spacing').addEventListener('input', (e) => {
+    draft.paraSpacing = Number(e.target.value);
+    $('ap-para-val').textContent = `${draft.paraSpacing.toFixed(2)}em`;
+    syncLive();
+  });
+
+  $('ap-page-pad').addEventListener('input', (e) => {
+    draft.pagePaddingX = Number(e.target.value);
+    $('ap-pad-val').textContent = `${draft.pagePaddingX}px`;
+    syncLive();
+  });
 }
 
 function setImmersiveMode(active) {
@@ -2057,7 +2310,7 @@ async function initApp() {
   currentArchiveId = state.archives[0]?.id || null;
 
   applyAppTheme(state.settings.theme);
-  applyReaderFontSize(state.settings.readerFontSize || 15);
+  applyReaderAppearance();
   syncOpsDrawerUi();
   $('sandbox-raw-input').value = SANDBOX_SAMPLE_TEXT;
 
@@ -2125,16 +2378,19 @@ async function initApp() {
     }
   });
 
-  // Font Size controls
+  // Font Size & Visual Appearance controls
   $('btn-font-smaller').addEventListener('click', async () => {
-    applyReaderFontSize((state.settings.readerFontSize || 15) - 1);
+    applyReaderFontSize((getReaderStyle().fontSize || 16) - 1);
     await saveVaultState(state);
   });
 
   $('btn-font-larger').addEventListener('click', async () => {
-    applyReaderFontSize((state.settings.readerFontSize || 15) + 1);
+    applyReaderFontSize((getReaderStyle().fontSize || 16) + 1);
     await saveVaultState(state);
   });
+
+  $('btn-reader-appearance')?.addEventListener('click', openReaderAppearanceModal);
+  $('btn-css-open-appearance')?.addEventListener('click', openReaderAppearanceModal);
 
   // Search input
   $('search-archives-input').addEventListener('input', (e) => {
