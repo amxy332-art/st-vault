@@ -153,18 +153,22 @@
           <div class="floor-jumper-widget" id="floor-jumper-widget" style="display:none;">
             <div class="floor-jumper-popover" id="floor-jumper-popover">
               <div class="floor-jumper-head">
-                <span class="floor-jumper-readout" id="floor-jumper-readout">#1 / 1</span>
+                <span class="floor-jumper-readout" id="floor-jumper-readout">#1 / 1 · 0%</span>
                 <button type="button" class="icon-btn" id="btn-jumper-close" title="收起跳转助手">✕</button>
               </div>
-              <input
-                type="range"
-                id="floor-jumper-slider"
-                class="floor-jumper-slider"
-                min="1"
-                max="1"
-                value="1"
-                aria-label="拖动跳转到指定楼层"
-              />
+              <div class="floor-jumper-slider-wrap" id="floor-jumper-slider-wrap">
+                <div class="floor-jumper-drag-badge" id="floor-jumper-drag-badge">0%</div>
+                <input
+                  type="range"
+                  id="floor-jumper-slider"
+                  class="floor-jumper-slider"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value="0"
+                  aria-label="拖动调节当前楼层内部阅读进度"
+                />
+              </div>
               <div class="floor-jumper-actions">
                 <button type="button" class="btn btn-sm" id="btn-floor-prev" style="flex:1;">← 上一层</button>
                 <button type="button" class="btn btn-sm" id="btn-floor-next" style="flex:1;">下一层 →</button>

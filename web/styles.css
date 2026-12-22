@@ -1225,13 +1225,92 @@ body.immersive-reading .floor-jumper-widget {
   color: var(--accent);
 }
 
-.floor-jumper-slider {
-  width: 100%;
-  height: 28px;
-  margin: 2px 0;
-  cursor: pointer;
-  accent-color: var(--accent);
+.floor-jumper-slider-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 6px 0;
   touch-action: none;
+  user-select: none;
+}
+
+.floor-jumper-drag-badge {
+  position: absolute;
+  top: -24px;
+  left: 0%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+}
+
+.floor-jumper-slider-wrap.dragging .floor-jumper-drag-badge {
+  opacity: 1;
+}
+
+.floor-jumper-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 40px; /* Wide transparent touch hit-area for mobile fingers */
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.floor-jumper-slider:focus {
+  outline: none;
+}
+
+.floor-jumper-slider::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.floor-jumper-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-elevated);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
+  transition: transform 0.1s ease;
+}
+
+.floor-jumper-slider:active::-webkit-slider-thumb {
+  transform: scale(1.22);
+}
+
+.floor-jumper-slider::-moz-range-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.floor-jumper-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-elevated);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
 }
 
 .floor-jumper-actions {

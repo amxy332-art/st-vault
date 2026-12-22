@@ -41,6 +41,7 @@ let regexBindTab = 'global'; // 'global' | 'character'
 let regexSelectedCharId = null;
 let regexTabFilter = 'all';
 const collapsedRegexGroupIds = new Set();
+const collapsedQuickRegexGroupIds = new Set();
 
 let renderedFloorLimit = 60;
 let receiverOnline = false;
@@ -52,6 +53,8 @@ let inPageSearchQuery = '';
 let inPageMatchMarks = [];
 let inPageActiveIdx = -1;
 let currentVisibleFloor = 1;
+let currentFloorProgress = 0; // 0..100 inside current floor
+let isDraggingFloorSlider = false;
 let jumperExpanded = false;
 
 const $ = (id) => document.getElementById(id);
@@ -381,6 +384,34 @@ function openModal({ title, bodyHtml, footerButtons = [] }) {
 
 function closeModal() {
   $('modal-backdrop').classList.remove('open');
+}
+
+function openDangerConfirmModal({ title = '确认删除', message, confirmLabel = '确认删除', onConfirm, onCancel = null }) {
+  openModal({
+    title,
+    bodyHtml: `
+      <p style="margin:0; font-size:13.5px; line-height:1.65; color:var(--text-primary);">
+        ${escapeHtml(message)}
+      </p>
+    `,
+    footerButtons: [
+      {
+        label: '取消',
+        onClick: () => {
+          closeModal();
+          if (typeof onCancel === 'function') onCancel();
+        },
+      },
+      {
+        label: confirmLabel,
+        className: 'btn-danger',
+        onClick: async () => {
+          closeModal();
+          await onConfirm();
+        },
+      },
+    ],
+  });
 }
 
 /* -------------------- Theme & Navigation -------------------- */
@@ -737,14 +768,21 @@ function renderArchiveList() {
   });
 
   container.querySelectorAll('[data-del-grp]').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
+    btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const g = charObj.groups.find(x => x.id === btn.dataset.delGrp);
       if (!g) return;
-      deleteCharacterGroup(state, charObj.id, g.id);
-      await saveVaultState(state);
-      renderArchiveList();
-      showToast(`已删除分组「${g.name}」，其下记录已移回默认分组`);
+      openDangerConfirmModal({
+        title: '确认删除归档分组？',
+        message: `确认删除角色「${charObj.name}」下的分组「${g.name}」吗？该分组下的记录会自动保留并移回「${DEFAULT_GROUP_NAME}」。`,
+        confirmLabel: '确认删除分组',
+        onConfirm: async () => {
+          deleteCharacterGroup(state, charObj.id, g.id);
+          await saveVaultState(state);
+          renderArchiveList();
+          showToast(`已删除分组「${g.name}」，其下记录已移回默认分组`);
+        },
+      });
     });
   });
 
@@ -902,12 +940,20 @@ function renderReader() {
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
-          archive.messages.splice(idx, 1);
-          archive.updatedAt = Date.now();
-          await saveVaultState(state);
-          renderArchiveList();
-          renderReader();
-          showToast(`已删除第 #${idx + 1} 楼`);
+          const speakerName = floor.name || (floor.is_user ? archive.userName : archive.charName) || '未命名';
+          openDangerConfirmModal({
+            title: '确认删除该楼层？',
+            message: `确认删除第 #${idx + 1} 楼（${speakerName}）吗？删除后无法恢复。`,
+            confirmLabel: '确认删除',
+            onConfirm: async () => {
+              archive.messages.splice(idx, 1);
+              archive.updatedAt = Date.now();
+              await saveVaultState(state);
+              renderArchiveList();
+              renderReader();
+              showToast(`已删除第 #${idx + 1} 楼`);
+            },
+          });
         }
       });
     });
@@ -944,7 +990,70 @@ function renderReader() {
   syncFloorJumperUi(msgs.length);
 }
 
-/* -------------------- Feature 1: Reader Quick Active Regex Panel -------------------- */
+/* -------------------- Feature 1: Reader Quick Active Regex Panel (Grouped + Whole-Group Toggle) -------------------- */
+function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
+  const isChar = r.bindType === 'character';
+  const isSurface = r.mode !== 'direct';
+  const isEditing = editingRuleId === r.id;
+
+  const editFormHtml = isEditing ? `
+    <div class="quick-rx-edit-box">
+      <div class="grid-2">
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">规则名称</label>
+          <input type="text" id="qrx-name" class="input-field" value="${escapeHtml(r.name)}" />
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">处理方式 / 作用对象</label>
+          <div style="display:flex; gap:6px;">
+            <select id="qrx-mode" class="select-field">
+              <option value="surface" ${isSurface ? 'selected' : ''}>表面处理</option>
+              <option value="direct" ${!isSurface ? 'selected' : ''}>直接处理</option>
+            </select>
+            <select id="qrx-scope" class="select-field">
+              <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI</option>
+              <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户</option>
+              <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label class="form-label">查找正则</label>
+        <input type="text" id="qrx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label class="form-label">替换为</label>
+        <textarea id="qrx-replace" class="textarea-field code-editor" rows="3">${escapeHtml(r.replaceString)}</textarea>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:6px;">
+        <button type="button" class="btn btn-sm" id="qrx-cancel-edit">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="qrx-save-edit" data-save-id="${escapeHtml(r.id)}">保存并刷新阅读</button>
+      </div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
+      <div class="quick-rx-top">
+        <div style="min-width:0; flex:1;">
+          <div class="rule-title-row" style="margin-bottom:3px;">
+            <span class="rule-name">${escapeHtml(r.name)}</span>
+            <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
+            <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
+          </div>
+          <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+        </div>
+        <div style="display:flex; gap:5px; flex-shrink:0;">
+          <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
+          <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
+        </div>
+      </div>
+      ${editFormHtml}
+    </div>
+  `;
+}
+
 function openQuickActiveRegexModal(editingRuleId = null) {
   const archive = getCurrentArchive();
   if (!archive) {
@@ -956,70 +1065,80 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   const effectiveRules = getEffectiveRulesForArchive(archive);
   const scopeLabel = { all: '全部楼层', ai: '仅 AI', user: '仅用户' };
 
-  const cardsHtml = effectiveRules.length === 0
-    ? `<div class="empty-state" style="padding:20px;"><p>当前记录暂无任何全局或角色局部正则。</p></div>`
-    : effectiveRules.map(r => {
-        const isChar = r.bindType === 'character';
-        const isSurface = r.mode !== 'direct';
-        const isEditing = editingRuleId === r.id;
+  // Build grouped sections matching Regex Studio (Character Local groups + ungrouped, then Global groups + ungrouped)
+  const sections = [];
 
-        const editFormHtml = isEditing ? `
-          <div class="quick-rx-edit-box">
-            <div class="grid-2">
-              <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">规则名称</label>
-                <input type="text" id="qrx-name" class="input-field" value="${escapeHtml(r.name)}" />
-              </div>
-              <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">处理方式 / 作用对象</label>
-                <div style="display:flex; gap:6px;">
-                  <select id="qrx-mode" class="select-field">
-                    <option value="surface" ${isSurface ? 'selected' : ''}>表面处理</option>
-                    <option value="direct" ${!isSurface ? 'selected' : ''}>直接处理</option>
-                  </select>
-                  <select id="qrx-scope" class="select-field">
-                    <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI</option>
-                    <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户</option>
-                    <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">查找正则</label>
-              <input type="text" id="qrx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">替换为</label>
-              <textarea id="qrx-replace" class="textarea-field code-editor" rows="3">${escapeHtml(r.replaceString)}</textarea>
-            </div>
-            <div style="display:flex; justify-content:flex-end; gap:6px;">
-              <button type="button" class="btn btn-sm" id="qrx-cancel-edit">取消</button>
-              <button type="button" class="btn btn-sm btn-primary" id="qrx-save-edit" data-save-id="${escapeHtml(r.id)}">保存并刷新阅读</button>
-            </div>
-          </div>
-        ` : '';
+  const appendScopeSections = (bindType, characterId, badgeText, isCharScope) => {
+    const scopeRules = effectiveRules.filter(r =>
+      isCharScope
+        ? (r.bindType === 'character' && r.characterId === characterId)
+        : (r.bindType !== 'character')
+    );
+    if (scopeRules.length === 0) return;
+
+    const groups = getScopedRegexGroups(bindType, characterId);
+    const validGroupIds = new Set(groups.map(g => g.id));
+
+    for (const g of groups) {
+      const gRules = scopeRules.filter(r => r.groupId === g.id);
+      if (gRules.length === 0) continue;
+      sections.push({
+        key: `qgrp_${g.id}`,
+        title: g.name,
+        badgeText,
+        isCharScope,
+        rules: gRules,
+      });
+    }
+
+    const ungrouped = scopeRules.filter(r => !r.groupId || !validGroupIds.has(r.groupId));
+    if (ungrouped.length > 0) {
+      sections.push({
+        key: `qgrp_ungrouped_${bindType}_${characterId || 'global'}`,
+        title: '未分组',
+        badgeText,
+        isCharScope,
+        rules: ungrouped,
+      });
+    }
+  };
+
+  if (archive.characterId) {
+    appendScopeSections('character', archive.characterId, `角色局部 · ${charObj?.name || ''}`, true);
+  }
+  appendScopeSections('global', null, '全局正则', false);
+
+  const groupedHtml = sections.length === 0
+    ? `<div class="empty-state" style="padding:20px;"><p>当前记录暂无任何全局或角色局部正则。</p></div>`
+    : sections.map(sec => {
+        const isCollapsed = collapsedQuickRegexGroupIds.has(sec.key);
+        const enabledCount = sec.rules.filter(r => r.enabled).length;
+        const anyEnabled = enabledCount > 0;
+        const allEnabled = enabledCount === sec.rules.length;
+        const ruleIdsCsv = sec.rules.map(r => r.id).join(',');
 
         return `
-          <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
-            <div class="quick-rx-top">
-              <div style="min-width:0; flex:1;">
-                <div class="rule-title-row" style="margin-bottom:3px;">
-                  <span class="rule-name">${escapeHtml(r.name)}</span>
-                  <span class="badge" style="${isChar ? 'color:var(--accent); border-color:hsla(28,70%,56%,0.4);' : ''}">
-                    ${isChar ? `角色局部 · ${escapeHtml(charObj?.name || '')}` : '全局正则'}
-                  </span>
-                  <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
-                  <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
-                </div>
-                <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+          <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" style="margin-bottom:10px;">
+            <div class="regex-group-head" data-qrx-grp-collapse="${escapeHtml(sec.key)}">
+              <div class="group-section-title" style="flex-wrap:wrap;">
+                <span>${isCollapsed ? '▸' : '▾'}</span>
+                <span>${escapeHtml(sec.title)}</span>
+                <span class="badge" style="${sec.isCharScope ? 'color:var(--accent); border-color:rgba(192,123,90,0.4);' : ''}">
+                  ${escapeHtml(sec.badgeText)}
+                </span>
+                <span style="color:var(--text-muted); font-weight:400;">(已开 ${enabledCount}/${sec.rules.length})</span>
               </div>
-              <div style="display:flex; gap:5px; flex-shrink:0;">
-                <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
-                <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
-              </div>
+              <button
+                type="button"
+                class="btn btn-sm ${anyEnabled ? 'btn-toggle on' : ''}"
+                data-qrx-grp-master="${escapeHtml(ruleIdsCsv)}"
+                data-qrx-grp-next="${allEnabled ? '0' : '1'}"
+                title="一键开启或停用本组全部正则"
+              >${allEnabled ? '整组停用' : '整组启用'}</button>
             </div>
-            ${editFormHtml}
+            <div class="regex-group-body" style="padding:8px;">
+              ${sec.rules.map(r => buildQuickRegexCardHtml(r, { charName: charObj?.name || '', scopeLabel, editingRuleId })).join('')}
+            </div>
           </div>
         `;
       }).join('');
@@ -1028,9 +1147,9 @@ function openQuickActiveRegexModal(editingRuleId = null) {
     title: `当前记录生效正则（共 ${effectiveRules.length} 条）`,
     bodyHtml: `
       <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
-        修改开关或编辑保存后将<strong>立即刷新当前阅读页面</strong>渲染效果。
+        按分组归类展示（含未分组），支持单条或整组一键开关与快编，保存后<strong>立即刷新当前阅读渲染</strong>。
       </p>
-      <div>${cardsHtml}</div>
+      <div>${groupedHtml}</div>
     `,
     footerButtons: [
       {
@@ -1045,6 +1164,37 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   });
 
   const body = $('modal-body');
+
+  body.querySelectorAll('[data-qrx-grp-collapse]').forEach(head => {
+    head.addEventListener('click', () => {
+      const k = head.dataset.qrxGrpCollapse;
+      if (collapsedQuickRegexGroupIds.has(k)) collapsedQuickRegexGroupIds.delete(k);
+      else collapsedQuickRegexGroupIds.add(k);
+      openQuickActiveRegexModal(editingRuleId);
+    });
+  });
+
+  body.querySelectorAll('[data-qrx-grp-master]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const ids = new Set((btn.dataset.qrxGrpMaster || '').split(',').filter(Boolean));
+      const enableTarget = btn.dataset.qrxGrpNext === '1';
+      let changed = 0;
+      for (const r of state.regexRules) {
+        if (ids.has(r.id)) {
+          r.enabled = enableTarget;
+          changed++;
+        }
+      }
+      if (changed > 0) {
+        await saveVaultState(state);
+        renderReader();
+        openQuickActiveRegexModal(editingRuleId);
+        showToast(enableTarget ? `已整组启用 ${changed} 条正则` : `已整组停用 ${changed} 条正则`);
+      }
+    });
+  });
+
   body.querySelectorAll('[data-qrx-toggle]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const rule = state.regexRules.find(x => x.id === btn.dataset.qrxToggle);
@@ -1091,11 +1241,40 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   }
 }
 
-/* -------------------- Feature 2: Collapsible Floor Jumper Widget -------------------- */
+/* -------------------- Feature 2: Collapsible Floor Jumper + In-Floor Progress Bar (0%-100%) -------------------- */
+function getFloorScrollBounds(floorOneBased) {
+  const scrollBox = $('reader-scroll-container');
+  const card = $('reader-stream')?.querySelector(`.floor-card[data-floor-idx="${floorOneBased - 1}"]`);
+  if (!scrollBox || !card) return null;
+
+  const boxRect = scrollBox.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const cardTopInScroll = scrollBox.scrollTop + (cardRect.top - boxRect.top);
+  const cardHeight = card.offsetHeight;
+  const viewH = scrollBox.clientHeight;
+  const maxContainerScroll = Math.max(0, scrollBox.scrollHeight - viewH);
+
+  const startTop = Math.min(maxContainerScroll, Math.max(0, cardTopInScroll - 12));
+  const rawSpan = cardHeight > viewH ? (cardHeight - viewH + 24) : Math.max(1, cardHeight);
+  const endTop = Math.min(maxContainerScroll, startTop + rawSpan);
+  const span = Math.max(0, endTop - startTop);
+
+  return { scrollBox, startTop, endTop, span };
+}
+
+function updateDragBadgeUi(pct) {
+  const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+  const badge = $('floor-jumper-drag-badge');
+  if (badge) {
+    badge.textContent = `${Math.round(clamped)}%`;
+    badge.style.left = `${clamped}%`;
+  }
+}
+
 function syncFloorJumperUi(totalFloors) {
   const widget = $('floor-jumper-widget');
   if (!widget) return;
-  if (!totalFloors || totalFloors <= 1) {
+  if (!totalFloors || totalFloors < 1) {
     widget.style.display = 'none';
     return;
   }
@@ -1103,13 +1282,30 @@ function syncFloorJumperUi(totalFloors) {
   widget.classList.toggle('expanded', jumperExpanded);
 
   currentVisibleFloor = Math.min(Math.max(1, currentVisibleFloor), totalFloors);
-  const slider = $('floor-jumper-slider');
-  slider.min = '1';
-  slider.max = String(totalFloors);
-  slider.value = String(currentVisibleFloor);
+  const pct = Math.min(100, Math.max(0, currentFloorProgress));
 
-  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${totalFloors}`;
+  const slider = $('floor-jumper-slider');
+  if (slider && !isDraggingFloorSlider) {
+    slider.value = String(Math.round(pct * 2) / 2);
+  }
+  updateDragBadgeUi(pct);
+
+  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${totalFloors} · ${Math.round(pct)}%`;
   $('floor-jumper-fab-label').textContent = `#${currentVisibleFloor}/${totalFloors}`;
+}
+
+function scrollCurrentFloorByPercent(pct) {
+  const archive = getCurrentArchive();
+  if (!archive || !archive.messages || archive.messages.length === 0) return;
+  const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+  currentFloorProgress = clamped;
+
+  const bounds = getFloorScrollBounds(currentVisibleFloor);
+  if (bounds) {
+    bounds.scrollBox.scrollTop = bounds.startTop + bounds.span * (clamped / 100);
+  }
+  updateDragBadgeUi(clamped);
+  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${archive.messages.length} · ${Math.round(clamped)}%`;
 }
 
 function jumpToFloor(targetOneBased, { instant = false } = {}) {
@@ -1119,6 +1315,7 @@ function jumpToFloor(targetOneBased, { instant = false } = {}) {
   const total = archive.messages.length;
   const clamped = Math.min(Math.max(1, Math.round(targetOneBased)), total);
   currentVisibleFloor = clamped;
+  currentFloorProgress = 0;
 
   // Auto-expand lazy renderedFloorLimit if jumping past loaded chunk
   if (clamped > renderedFloorLimit) {
@@ -1128,16 +1325,17 @@ function jumpToFloor(targetOneBased, { instant = false } = {}) {
 
   const targetEl = $('reader-stream').querySelector(`[data-floor-idx="${clamped - 1}"]`);
   if (targetEl) {
-    targetEl.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
+    targetEl.scrollIntoView({ behavior: instant ? 'instant' : 'smooth', block: 'start' });
   }
   syncFloorJumperUi(total);
 }
 
 function detectVisibleFloorOnScroll() {
+  if (isDraggingFloorSlider) return;
   const archive = getCurrentArchive();
-  if (!archive || !archive.messages || archive.messages.length <= 1) return;
+  if (!archive || !archive.messages || archive.messages.length < 1) return;
   const scrollBox = $('reader-scroll-container');
-  const boxTop = scrollBox.getBoundingClientRect().top + 24;
+  const boxTop = scrollBox.getBoundingClientRect().top + 28;
   const cards = $('reader-stream').querySelectorAll('.floor-card[data-floor-idx]');
   let bestFloor = 1;
   for (const card of cards) {
@@ -1148,13 +1346,18 @@ function detectVisibleFloorOnScroll() {
       break;
     }
   }
-  if (bestFloor !== currentVisibleFloor) {
-    currentVisibleFloor = bestFloor;
-    syncFloorJumperUi(archive.messages.length);
+  currentVisibleFloor = bestFloor;
+
+  const bounds = getFloorScrollBounds(bestFloor);
+  if (bounds && bounds.span > 0) {
+    currentFloorProgress = Math.min(100, Math.max(0, ((bounds.scrollBox.scrollTop - bounds.startTop) / bounds.span) * 100));
+  } else {
+    currentFloorProgress = 0;
   }
+  syncFloorJumperUi(archive.messages.length);
 }
 
-/* -------------------- Feature 3: In-Page Text Search & Highlight -------------------- */
+/* -------------------- Feature 3: In-Page Text Search & Highlight (Instant Jump) -------------------- */
 function updateInPageCountUi() {
   const el = $('inpage-search-count');
   if (!el) return;
@@ -1182,7 +1385,7 @@ function activateInPageMatch(index, { scroll = true } = {}) {
       parent = parent.parentElement;
     }
     if (scroll) {
-      activeMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      activeMark.scrollIntoView({ behavior: 'instant', block: 'center' });
     }
   }
   updateInPageCountUi();
@@ -1382,13 +1585,14 @@ function openNewArchiveModal() {
   const charDatalist = (state.characters || [])
     .map(c => `<option value="${escapeHtml(c.name)}"></option>`)
     .join('');
+  const suggestedTitle = `${activeChar?.name || '新建归档'} · ${new Date().toLocaleDateString('zh-CN')}`;
 
   openModal({
     title: '新建归档记录',
     bodyHtml: `
       <div class="form-group">
-        <label class="form-label">记录标题</label>
-        <input type="text" id="m-new-title" class="input-field" placeholder="例如：第三章支线存档" />
+        <label class="form-label">记录标题（留空则自动使用建议名称）</label>
+        <input type="text" id="m-new-title" class="input-field" value="" placeholder="${escapeHtml(suggestedTitle)}" />
       </div>
       <div class="grid-2">
         <div class="form-group">
@@ -1416,8 +1620,9 @@ function openNewArchiveModal() {
         label: '创建归档',
         className: 'btn-primary',
         onClick: async () => {
-          const title = $('m-new-title').value.trim() || '新建归档记录';
           const charName = $('m-new-char').value.trim() || '未命名角色';
+          const fallbackTitle = `${charName} · ${new Date().toLocaleDateString('zh-CN')}`;
+          const title = $('m-new-title').value.trim() || fallbackTitle;
           const groupName = $('m-new-group').value.trim();
           const userName = $('m-new-user').value.trim() || 'User';
           const firstContent = $('m-new-content').value;
@@ -1484,8 +1689,8 @@ function openArchiveSettingsModal(archive) {
     title: '记录重命名、移动位置与专属设置',
     bodyHtml: `
       <div class="form-group">
-        <label class="form-label">记录名称</label>
-        <input type="text" id="m-doc-title" class="input-field" value="${escapeHtml(archive.title)}" />
+        <label class="form-label">记录名称（留空保持当前名称）</label>
+        <input type="text" id="m-doc-title" class="input-field" value="" placeholder="${escapeHtml(archive.title)}" />
       </div>
       <div class="grid-2">
         <div class="form-group">
@@ -1590,15 +1795,21 @@ function openArchiveSettingsModal(archive) {
     showToast('已导出纯文本文件');
   });
 
-  $('m-btn-delete-doc').addEventListener('click', async () => {
-    state.archives = state.archives.filter(a => a.id !== archive.id);
-    currentArchiveId = state.archives[0]?.id || null;
-    await saveVaultState(state);
-    closeModal();
-    $('view-library').setAttribute('data-mobile-detail', 'false');
-    renderArchiveList();
-    renderReader();
-    showToast('已删除该篇归档');
+  $('m-btn-delete-doc').addEventListener('click', () => {
+    openDangerConfirmModal({
+      title: '确认删除整篇归档？',
+      message: `确认删除整篇归档「${archive.title}」（共 ${(archive.messages || []).length} 楼）吗？删除后无法恢复。`,
+      confirmLabel: '确认删除归档',
+      onConfirm: async () => {
+        state.archives = state.archives.filter(a => a.id !== archive.id);
+        currentArchiveId = state.archives[0]?.id || null;
+        await saveVaultState(state);
+        $('view-library').setAttribute('data-mobile-detail', 'false');
+        renderArchiveList();
+        renderReader();
+        showToast('已删除该篇归档');
+      },
+    });
   });
 }
 
@@ -1712,15 +1923,29 @@ function renderRegexList() {
   for (const g of groups) {
     const gRules = scopedRules.filter(r => r.groupId === g.id);
     const isCollapsed = collapsedRegexGroupIds.has(g.id);
+    const enabledCount = gRules.filter(r => r.enabled).length;
+    const allEnabled = gRules.length > 0 && enabledCount === gRules.length;
+    const anyEnabled = enabledCount > 0;
+    const ruleIdsCsv = gRules.map(r => r.id).join(',');
+
     html += `
       <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" data-rgrp-id="${escapeHtml(g.id)}">
         <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(g.id)}">
           <div class="group-section-title">
             <span>${isCollapsed ? '▸' : '▾'}</span>
             <span>${escapeHtml(g.name)}</span>
-            <span style="color:var(--text-muted); font-weight:400;">(${gRules.length} 条)</span>
+            <span style="color:var(--text-muted); font-weight:400;">(已开 ${enabledCount}/${gRules.length})</span>
           </div>
-          <div style="display:flex; gap:4px;">
+          <div style="display:flex; align-items:center; gap:5px;">
+            ${gRules.length > 0 ? `
+              <button
+                type="button"
+                class="btn btn-sm ${anyEnabled ? 'btn-toggle on' : ''}"
+                data-master-rgrp="${escapeHtml(ruleIdsCsv)}"
+                data-master-next="${allEnabled ? '0' : '1'}"
+                title="一键开启或停用该分组下全部正则"
+              >${allEnabled ? '整组停用' : '整组启用'}</button>
+            ` : ''}
             <button type="button" class="icon-btn" data-rename-rgrp="${escapeHtml(g.id)}">改名</button>
             <button type="button" class="icon-btn" data-del-rgrp="${escapeHtml(g.id)}" style="color:var(--danger);" title="删除分组（规则自动移至未分组）">删组</button>
           </div>
@@ -1738,14 +1963,28 @@ function renderRegexList() {
   // 2. Ungrouped ("未分组") Block
   const ungroupedKey = `__ungrouped_${bindType}_${characterId || 'global'}`;
   const isUngroupedCollapsed = collapsedRegexGroupIds.has(ungroupedKey);
+  const ugEnabledCount = ungroupedRules.filter(r => r.enabled).length;
+  const ugAllEnabled = ungroupedRules.length > 0 && ugEnabledCount === ungroupedRules.length;
+  const ugAnyEnabled = ugEnabledCount > 0;
+  const ugRuleIdsCsv = ungroupedRules.map(r => r.id).join(',');
+
   html += `
     <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''}">
       <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(ungroupedKey)}">
         <div class="group-section-title">
           <span>${isUngroupedCollapsed ? '▸' : '▾'}</span>
           <span>未分组</span>
-          <span style="color:var(--text-muted); font-weight:400;">(${ungroupedRules.length} 条)</span>
+          <span style="color:var(--text-muted); font-weight:400;">(已开 ${ugEnabledCount}/${ungroupedRules.length})</span>
         </div>
+        ${ungroupedRules.length > 0 ? `
+          <button
+            type="button"
+            class="btn btn-sm ${ugAnyEnabled ? 'btn-toggle on' : ''}"
+            data-master-rgrp="${escapeHtml(ugRuleIdsCsv)}"
+            data-master-next="${ugAllEnabled ? '0' : '1'}"
+            title="一键开启或停用未分组中的全部正则"
+          >${ugAllEnabled ? '整组停用' : '整组启用'}</button>
+        ` : ''}
       </div>
       <div class="regex-group-body">
         ${ungroupedRules.length > 0
@@ -1768,6 +2007,29 @@ function renderRegexList() {
     });
   });
 
+  listEl.querySelectorAll('[data-master-rgrp]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const ids = new Set((btn.dataset.masterRgrp || '').split(',').filter(Boolean));
+      const enableTarget = btn.dataset.masterNext === '1';
+      let changed = 0;
+      for (const r of state.regexRules) {
+        if (ids.has(r.id)) {
+          r.enabled = enableTarget;
+          changed++;
+        }
+      }
+      if (changed > 0) {
+        await saveVaultState(state);
+        renderRegexList();
+        renderArchiveList();
+        renderReader();
+        updateSandboxPreview();
+        showToast(enableTarget ? `已整组启用 ${changed} 条正则` : `已整组停用 ${changed} 条正则`);
+      }
+    });
+  });
+
   listEl.querySelectorAll('[data-rename-rgrp]').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1777,14 +2039,21 @@ function renderRegexList() {
   });
 
   listEl.querySelectorAll('[data-del-rgrp]').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
+    btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const g = state.regexGroups.find(x => x.id === btn.dataset.delRgrp);
       if (!g) return;
-      deleteRegexGroup(state, g.id);
-      await saveVaultState(state);
-      renderRegexList();
-      showToast(`已删除正则分组「${g.name}」，规则已移至未分组`);
+      openDangerConfirmModal({
+        title: '确认删除正则分组？',
+        message: `确认删除正则分组「${g.name}」吗？分组内的规则会自动保留并移至「未分组」。`,
+        confirmLabel: '确认删除分组',
+        onConfirm: async () => {
+          deleteRegexGroup(state, g.id);
+          await saveVaultState(state);
+          renderRegexList();
+          showToast(`已删除正则分组「${g.name}」，规则已移至未分组`);
+        },
+      });
     });
   });
 
@@ -1821,8 +2090,22 @@ function renderRegexList() {
           openRegexEditModal(rule);
           return;
         } else if (act === 'delete') {
-          state.regexRules.splice(idx, 1);
-          showToast(`已删除规则「${rule.name}」`);
+          openDangerConfirmModal({
+            title: '确认删除正则规则？',
+            message: `确认删除正则规则「${rule.name}」吗？删除后无法恢复。`,
+            confirmLabel: '确认删除规则',
+            onConfirm: async () => {
+              const delIdx = state.regexRules.findIndex(x => x.id === ruleId);
+              if (delIdx !== -1) state.regexRules.splice(delIdx, 1);
+              await saveVaultState(state);
+              renderRegexList();
+              renderArchiveList();
+              renderReader();
+              updateSandboxPreview();
+              showToast(`已删除规则「${rule.name}」`);
+            },
+          });
+          return;
         }
 
         await saveVaultState(state);
@@ -2125,7 +2408,7 @@ async function applyParsedBackupObject(parsed, mode) {
   currentArchiveId = state.archives[0]?.id || null;
   selectedCharacterId = null;
   applyAppTheme(state.settings.theme);
-  applyReaderFontSize(state.settings.readerFontSize || 15);
+  applyReaderAppearance();
   syncOpsDrawerUi();
   await saveVaultState(state);
   renderArchiveList();
@@ -2165,14 +2448,26 @@ function openTextBackupModal() {
       {
         label: '粘贴覆盖还原',
         className: 'btn-danger',
-        onClick: async () => {
+        onClick: () => {
+          let parsed;
           try {
-            const parsed = JSON.parse($('m-backup-textarea').value.trim());
-            await applyParsedBackupObject(parsed, 'replace');
-            closeModal();
+            parsed = JSON.parse($('m-backup-textarea').value.trim());
           } catch (err) {
             showToast('备份码解析失败: ' + err.message);
+            return;
           }
+          openDangerConfirmModal({
+            title: '确认覆盖还原全部数据？',
+            message: `即将用粘贴的备份数据完全覆盖当前所有内容（现有 ${state.archives.length} 篇归档、${state.regexRules.length} 条正则与本地配置将被替换），此操作无法撤销！`,
+            confirmLabel: '确认覆盖还原',
+            onConfirm: async () => {
+              try {
+                await applyParsedBackupObject(parsed, 'replace');
+              } catch (err) {
+                showToast('覆盖还原失败: ' + err.message);
+              }
+            },
+          });
         },
       },
     ],
@@ -2465,19 +2760,46 @@ async function initApp() {
   });
 
   $('btn-floor-prev').addEventListener('click', () => {
-    jumpToFloor(currentVisibleFloor - 1);
+    jumpToFloor(currentVisibleFloor - 1, { instant: true });
   });
 
   $('btn-floor-next').addEventListener('click', () => {
-    jumpToFloor(currentVisibleFloor + 1);
+    jumpToFloor(currentVisibleFloor + 1, { instant: true });
   });
 
-  $('floor-jumper-slider').addEventListener('input', (e) => {
-    const total = getCurrentArchive()?.messages?.length || 1;
-    const target = Number(e.target.value);
-    $('floor-jumper-readout').textContent = `#${target} / ${total}`;
-    $('floor-jumper-fab-label').textContent = `#${target}/${total}`;
-    jumpToFloor(target, { instant: true });
+  const sliderEl = $('floor-jumper-slider');
+  const sliderWrap = $('floor-jumper-slider-wrap');
+  let sliderDragRaf = 0;
+  let pendingSliderPct = 0;
+
+  const startSliderDrag = () => {
+    isDraggingFloorSlider = true;
+    if (sliderWrap) sliderWrap.classList.add('dragging');
+    updateDragBadgeUi(sliderEl.value);
+  };
+  const endSliderDrag = () => {
+    isDraggingFloorSlider = false;
+    if (sliderWrap) sliderWrap.classList.remove('dragging');
+  };
+
+  sliderEl.addEventListener('pointerdown', startSliderDrag);
+  sliderEl.addEventListener('touchstart', startSliderDrag, { passive: true });
+  sliderEl.addEventListener('pointerup', endSliderDrag);
+  sliderEl.addEventListener('pointercancel', endSliderDrag);
+  sliderEl.addEventListener('touchend', endSliderDrag);
+  sliderEl.addEventListener('change', endSliderDrag);
+
+  sliderEl.addEventListener('input', (e) => {
+    pendingSliderPct = Number(e.target.value);
+    isDraggingFloorSlider = true;
+    if (sliderWrap) sliderWrap.classList.add('dragging');
+    updateDragBadgeUi(pendingSliderPct);
+    if (!sliderDragRaf) {
+      sliderDragRaf = requestAnimationFrame(() => {
+        sliderDragRaf = 0;
+        scrollCurrentFloorByPercent(pendingSliderPct);
+      });
+    }
   });
 
   $('btn-toggle-surface').addEventListener('click', async () => {
@@ -2663,17 +2985,27 @@ async function initApp() {
     showToast('已新建 CSS 方案');
   });
 
-  $('btn-delete-css-theme').addEventListener('click', async () => {
+  $('btn-delete-css-theme').addEventListener('click', () => {
     if (state.cssThemes.length <= 1) {
       showToast('至少需要保留一套 CSS 方案');
       return;
     }
     const selId = $('css-theme-selector').value;
-    state.cssThemes = state.cssThemes.filter(t => t.id !== selId);
-    state.settings.defaultCssThemeId = state.cssThemes[0].id;
-    await saveVaultState(state);
-    renderCssStudio();
-    showToast('已删除该 CSS 方案');
+    const themeObj = state.cssThemes.find(t => t.id === selId);
+    const themeName = themeObj?.name || '该 CSS 方案';
+    openDangerConfirmModal({
+      title: '确认删除 CSS 方案？',
+      message: `确认删除 CSS 方案「${themeName}」吗？删除后无法恢复。`,
+      confirmLabel: '确认删除方案',
+      onConfirm: async () => {
+        state.cssThemes = state.cssThemes.filter(t => t.id !== selId);
+        state.settings.defaultCssThemeId = state.cssThemes[0].id;
+        await saveVaultState(state);
+        renderCssStudio();
+        renderReader();
+        showToast(`已删除 CSS 方案「${themeName}」`);
+      },
+    });
   });
 
   // Mobile APK & Extension System Share Buttons
@@ -2889,7 +3221,22 @@ async function initApp() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await applyParsedBackupObject(parsed, vaultImportMode);
+      if (vaultImportMode === 'replace') {
+        openDangerConfirmModal({
+          title: '确认覆盖还原全部数据？',
+          message: `即将使用备份文件「${file.name}」完全覆盖当前所有数据（现有 ${state.archives.length} 篇归档、${state.regexRules.length} 条正则与本地配置将被替换），此操作无法撤销！`,
+          confirmLabel: '确认覆盖还原',
+          onConfirm: async () => {
+            try {
+              await applyParsedBackupObject(parsed, 'replace');
+            } catch (err) {
+              showToast('覆盖还原失败: ' + err.message);
+            }
+          },
+        });
+      } else {
+        await applyParsedBackupObject(parsed, 'merge');
+      }
     } catch (err) {
       showToast('读取备份文件失败: ' + err.message);
     }
