@@ -19,9 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Publish extension to st-extension branch
+      - name: Publish extension to st-vault-exporter main branch
         env:
-          REPO_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          REPO_URL: https://x-access-token:${{ secrets.EXT_SYNC_TOKEN }}@github.com/amxy332-art/st-vault-exporter.git
         run: |
           SRC_DIR="sillytavern-extension/st-vault-exporter"
           TMP_DIR="$(mktemp -d)"
@@ -29,9 +29,9 @@ jobs:
           cp -r "${SRC_DIR}/." "${TMP_DIR}/"
 
           cd "${TMP_DIR}"
-          git init -b st-extension
+          git init -b main
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
           git commit -m "chore: sync st-vault-exporter from ${GITHUB_SHA}"
-          git push --force "${REPO_URL}" st-extension
+          git push --force "${REPO_URL}" main
