@@ -90,13 +90,14 @@ export function findFencedCodeRanges(text) {
       let scan = nextPos;
       let foundEnd = -1;
       const closeRe = new RegExp(`^[ \\t]*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
+      const tailCloseRe = new RegExp(`>[ \\t]*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
 
       while (scan < len) {
         const sLineEnd = text.indexOf('\n', scan);
         const sNext = sLineEnd === -1 ? len : sLineEnd + 1;
         const sRaw = sLineEnd === -1 ? text.slice(scan) : text.slice(scan, sLineEnd);
         const sLine = sRaw.endsWith('\r') ? sRaw.slice(0, -1) : sRaw;
-        if (closeRe.test(sLine)) {
+        if (closeRe.test(sLine) || tailCloseRe.test(sLine)) {
           foundEnd = sNext;
           break;
         }
@@ -423,16 +424,16 @@ function extractTrackAFromSegment(segment, cards) {
  * Track A entry point: extract bare frontend HTML documents & interactive
  * component blocks outside fenced code blocks into <!--ST_SANDBOX_CARD_N--> placeholders.
  */
-export function extractBareFrontendCards(text) {
+export function extractBareFrontendCards(text, existingCards = null) {
+  const cards = Array.isArray(existingCards) ? existingCards : [];
   if (!text || typeof text !== 'string') {
-    return { text: '', cards: [] };
+    return { text: '', cards };
   }
   if (!FRONTEND_DOC_RE.test(text) && !/<script(?=[\s/>])/i.test(text)) {
-    return { text, cards: [] };
+    return { text, cards };
   }
 
   const fencedRanges = findFencedCodeRanges(text);
-  const cards = [];
 
   if (fencedRanges.length === 0) {
     return {
@@ -1566,12 +1567,14 @@ export function buildOfflineShimScript({
 }
 
 /* ==========================================================================
-   Power-Saving rAF Height-Tracking Loop & Viewport Height Sync Script
+   Power-Saving Shrink-Safe rAF Height-Tracking Loop, Viewport Sync & Touch Activation
    Injected at the end of <body>:
-   - Listens to ResizeObserver(document.body), MutationObserver(document.body),
-     window.load, transitionend, and TH_UPDATE_VIEWPORT_HEIGHT messages
-   - Runs rAF loop calculating Math.ceil(max(body.scrollHeight, maxChildBottom))
-   - Posts { type: 'st-card-resize', id, height } on change
+   - Never uses documentElement.scrollHeight as a lower bound (allows shrinking cleanly
+     when <details> collapses)
+   - Measures Math.ceil(max(body.offsetHeight, max visible direct child bottom + marginBottom))
+   - Captures ResizeObserver, MutationObserver, toggle (capture), load (capture),
+     transitionend, animationend, fonts.ready, and TH_UPDATE_VIEWPORT_HEIGHT
+   - Activates mobile pure-CSS :hover/:active via passive touchstart without preventDefault
    - Auto-stops after 5 consecutive unchanged frames (zero idle CPU/battery)
    ========================================================================== */
 
@@ -1587,7 +1590,7 @@ export function buildHeightMeasureScript(cardId) {
   function computeEffectiveHeight() {
     var body = document.body;
     if (!body) return 0;
-    var bodyScrollH = body.scrollHeight || 0;
+    var bodyOffsetH = body.offsetHeight || 0;
     var bodyRect = body.getBoundingClientRect();
     var bodyStyle = window.getComputedStyle(body);
     var padBottom = parseFloat(bodyStyle.paddingBottom) || 0;
@@ -1610,7 +1613,7 @@ export function buildHeightMeasureScript(cardId) {
     }
 
     var childHeight = maxChildBottom > 0 ? (maxChildBottom + padBottom) : 0;
-    var effective = Math.max(bodyScrollH, childHeight);
+    var effective = Math.max(bodyOffsetH, childHeight);
     if (!isFinite(effective) || effective < 0) return 0;
     return Math.min(Math.ceil(effective), 50000);
   }
@@ -1636,7 +1639,7 @@ export function buildHeightMeasureScript(cardId) {
     }
   }
 
-  function scheduleMeasure() {
+  function scheduleUpdate() {
     stableFrames = 0;
     if (!rafId) {
       rafId = window.requestAnimationFrame(tick);
@@ -1645,15 +1648,20 @@ export function buildHeightMeasureScript(cardId) {
 
   function attachObservers() {
     if (!document.body) return;
+    // Activate mobile pure-CSS :hover/:active without blocking native clicks or <summary> toggles
+    try {
+      document.body.addEventListener('touchstart', function() {}, { passive: true });
+    } catch (_) {}
+
     if (typeof ResizeObserver === 'function') {
       try {
-        var ro = new ResizeObserver(scheduleMeasure);
+        var ro = new ResizeObserver(scheduleUpdate);
         ro.observe(document.body);
       } catch (_) {}
     }
     if (typeof MutationObserver === 'function') {
       try {
-        var mo = new MutationObserver(scheduleMeasure);
+        var mo = new MutationObserver(scheduleUpdate);
         mo.observe(document.body, {
           childList: true,
           subtree: true,
@@ -1662,20 +1670,25 @@ export function buildHeightMeasureScript(cardId) {
         });
       } catch (_) {}
     }
-    scheduleMeasure();
+    scheduleUpdate();
   }
 
   window.addEventListener('message', function(ev) {
     var d = ev && ev.data;
     if (d && d.type === 'TH_UPDATE_VIEWPORT_HEIGHT' && typeof d.height === 'number' && d.height > 0) {
       document.documentElement.style.setProperty('--TH-viewport-height', Math.round(d.height) + 'px');
-      scheduleMeasure();
+      scheduleUpdate();
     }
   });
 
-  window.addEventListener('load', scheduleMeasure);
-  document.addEventListener('transitionend', scheduleMeasure, true);
-  document.addEventListener('animationend', scheduleMeasure, true);
+  window.addEventListener('load', scheduleUpdate);
+  document.addEventListener('toggle', scheduleUpdate, true);
+  document.addEventListener('load', scheduleUpdate, true);
+  document.addEventListener('transitionend', scheduleUpdate, true);
+  document.addEventListener('animationend', scheduleUpdate, true);
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(scheduleUpdate);
+  }
 
   if (document.body) {
     attachObservers();
@@ -1707,11 +1720,12 @@ export function createSrcContent(rawHtml, options = {}) {
     Math.round(Number(options.viewportHeight) || (typeof window !== 'undefined' ? window.innerHeight : 800) || 800)
   );
 
-  // Step 1: Rewrite vh units across all 4 categories
-  const processed = replaceVhInContent(String(rawHtml || ''));
+  // Step 1: Strip optional UTF-8 BOM and rewrite vh units across all 4 categories
+  const cleanRaw = String(rawHtml || '').replace(/^\uFEFF/, '');
+  const processed = replaceVhInContent(cleanRaw);
 
-  const baseResetStyle = `<style data-st-vault="base-reset">:root{--TH-viewport-height:${viewportHeight}px;}*,*::before,*::after{box-sizing:border-box;}html,body{margin:0!important;padding:0;overflow:hidden!important;max-width:100%!important;background:transparent;}</style>`;
-  const antiCollapseStyle = `<style data-st-vault="anti-collapse">html,body{height:auto!important;min-height:0!important;}</style>`;
+  const baseResetStyle = `<style data-st-vault="base-reset">:root{--TH-viewport-height:${viewportHeight}px;}*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}html,body{margin:0!important;padding:0;overflow:hidden!important;max-width:100%!important;background:transparent;-webkit-tap-highlight-color:transparent;}body :where(:not(summary):not(button):not(a):not(input):not(textarea):not(select)){-webkit-touch-callout:none;}</style>`;
+  const antiCollapseStyle = `<style data-st-vault="anti-collapse">html{height:auto!important;min-height:0!important;}body{display:flow-root!important;height:auto!important;min-height:0!important;}</style>`;
   const offlineShim = buildOfflineShimScript({
     cardId,
     userName: options.userName,
@@ -1727,9 +1741,10 @@ export function createSrcContent(rawHtml, options = {}) {
 
   const hasCharset = /<meta\b[^>]*charset=/i.test(processed);
   const hasViewport = /<meta\b[^>]*name\s*=\s*["']?viewport["']?/i.test(processed);
-  const metaTags = `${hasCharset ? '' : '<meta charset="UTF-8">'}${hasViewport ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1.0">'}`;
+  const hasReferrer = /<meta\b[^>]*name\s*=\s*["']?referrer["']?/i.test(processed);
+  const metaTags = `${hasCharset ? '' : '<meta charset="UTF-8">'}${hasViewport ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1.0">'}${hasReferrer ? '' : '<meta name="referrer" content="no-referrer">'}`;
 
-  // Order inside <head> top: meta -> offline shims (before card scripts) -> base reset (before card styles)
+  // Order inside <head> top: meta (incl. no-referrer) -> offline shims (before card scripts) -> base reset (before card styles)
   const headPrefix = `${metaTags}\n${offlineShim}\n${baseResetStyle}\n`;
   const bodySuffix = `\n${antiCollapseStyle}\n${heightScript}\n`;
 
@@ -1738,7 +1753,7 @@ export function createSrcContent(rawHtml, options = {}) {
   const hasHeadTag = startsAsDoc && /<head(?=\s|>)/i.test(processed);
   const hasBodyTag = startsAsDoc && /<body(?=\s|>)/i.test(processed);
 
-  // Case A: Full or partial document structure present
+  // Case A: Full or partial document structure present — inject directly without nesting double <html>/<body>
   if (startsAsDoc && (hasHtmlTag || hasHeadTag || hasBodyTag)) {
     let doc = processed;
 

@@ -34,13 +34,17 @@ export function replaceMacros(text, context = {}) {
 export function compileStRegex(patternInput, defaultFlags = 'gm', macroCtx = null) {
   if (!patternInput || typeof patternInput !== 'string') return null;
   const raw = macroCtx ? replaceMacros(patternInput, macroCtx) : patternInput;
+  const trimmed = raw.trim();
 
-  // Match /pattern/flags syntax used by SillyTavern
-  const slashMatch = raw.match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+  // Match /pattern/flags syntax used by SillyTavern (allows g, i, m, s, u, d, v, y)
+  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
   try {
     if (slashMatch) {
       const body = slashMatch[1];
-      const flags = slashMatch[2] || 'g';
+      const rawFlags = slashMatch[2] || '';
+      const flags = rawFlags
+        ? Array.from(new Set(rawFlags.split(''))).join('')
+        : 'g';
       return new RegExp(body, flags);
     }
     return new RegExp(raw, defaultFlags);
@@ -64,6 +68,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
     : typeof rule.trimStrings === 'string'
       ? rule.trimStrings.split('\n').map(s => s.trim()).filter(Boolean)
       : [];
+  const isSurfaceRule = (rule.mode || 'surface') === 'surface';
 
   try {
     const cleanStr = (val) => {
@@ -84,7 +89,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
       const fullMatch = args[0];
       const groupCount = hasNamedGroups ? args.length - 4 : args.length - 3;
 
-      return replaceTemplate.replace(/\{\{match\}\}|\$(\$|&|<([^>]+)>|(\d+))/gi, (token, spec, namedGroup, numStr) => {
+      let replaced = replaceTemplate.replace(/\{\{match\}\}|\$(\$|&|<([^>]+)>|(\d+))/gi, (token, spec, namedGroup, numStr) => {
         if (token.toLowerCase() === '{{match}}') {
           return cleanStr(fullMatch);
         }
@@ -105,6 +110,14 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
         }
         return token;
       });
+
+      // When a surface regex replacement outputs a fenced code block (``` or ~~~),
+      // pad newlines before/after so adjacent prose never breaks fence detection.
+      if (isSurfaceRule && /(?:`{3,}|~{3,})/.test(replaced)) {
+        if (!replaced.startsWith('\n')) replaced = '\n\n' + replaced;
+        if (!replaced.endsWith('\n')) replaced = replaced + '\n\n';
+      }
+      return replaced;
     });
   } catch (err) {
     console.warn('[ST Vault] Regex replace error:', rule.name, err);
@@ -340,11 +353,12 @@ function escapeAttrValue(str) {
 }
 
 /**
- * Extract fenced code blocks (``` / ~~~) into <pre><code> placeholders without
- * blindly unwrapping ```html blocks, so Track B can inspect every <pre><code>
- * via isFrontendHtml() after Markdown rendering.
+ * Extract fenced code blocks (``` / ~~~) BEFORE Track A bare HTML extraction:
+ * - Qualifying frontend HTML fences (isFrontendHtml) become <!--ST_SANDBOX_CARD_N--> placeholders directly,
+ *   eliminating any collision between fenced <!DOCTYPE> and Track A bare HTML extraction.
+ * - Non-frontend fences become <pre><code> placeholders.
  */
-function extractFencedCodeBlocks(src, codePlaceholders) {
+function extractFencedCodeBlocks(src, codePlaceholders, sandboxCards = null) {
   const ranges = findFencedCodeRanges(src);
   if (ranges.length === 0) return src;
 
@@ -367,19 +381,33 @@ function extractFencedCodeBlocks(src, codePlaceholders) {
       const firstNl = rawBlock.indexOf('\n');
       if (firstNl !== -1) {
         const headerLine = rawBlock.slice(0, firstNl).replace(/\r$/, '');
-        const openM = headerLine.match(/^[ \t]*(?:`{3,}|~{3,})([a-zA-Z0-9_+-]*)/);
-        lang = openM ? (openM[1] || '') : '';
+        const openM = headerLine.match(/^[ \t]*(`{3,}|~{3,})([a-zA-Z0-9_+-]*)/);
+        const fenceChar = openM ? openM[1][0] : '`';
+        const fenceLen = openM ? openM[1].length : 3;
+        lang = openM ? (openM[2] || '') : '';
 
         let rest = rawBlock.slice(firstNl + 1);
-        // Strip trailing newline and closing fence line
         rest = rest.replace(/\r?\n?$/, '');
+        const closeLineRe = new RegExp(`^[ \\t]*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
         const lastNl = rest.lastIndexOf('\n');
-        if (lastNl !== -1) {
-          codeBody = rest.slice(0, lastNl).replace(/\r$/, '');
+        const lastLine = (lastNl !== -1 ? rest.slice(lastNl + 1) : rest).replace(/\r$/, '');
+
+        if (closeLineRe.test(lastLine)) {
+          codeBody = lastNl !== -1 ? rest.slice(0, lastNl).replace(/\r$/, '') : '';
         } else {
-          codeBody = '';
+          // Fallback: closing fence appended at end of last content line e.g. </html>```
+          const inlineTailRe = new RegExp(`${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
+          codeBody = rest.replace(inlineTailRe, '').replace(/\r$/, '');
         }
       }
+    }
+
+    if (Array.isArray(sandboxCards) && isFrontendHtml(codeBody)) {
+      const cardIdx = sandboxCards.length;
+      sandboxCards.push(codeBody);
+      out += `\n\n<!--ST_SANDBOX_CARD_${cardIdx}-->\n\n`;
+      cursor = fEnd;
+      continue;
     }
 
     const idx = codePlaceholders.length;
@@ -460,23 +488,25 @@ function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
  * Convert processed floor text (after surface regex pipeline + macro substitution)
  * into `{ html, extractedStyles, trackACards }` ready for Shadow DOM injection.
  * Pipeline order:
- *   Surface Regex -> Track A pre-Markdown extraction -> Markdown rendering
- *   -> (in mountShadowFloor) Track B <pre><code> hijack -> Dialogue quote coloring
+ *   Surface Regex -> Fenced frontend card extraction -> Track A bare HTML extraction
+ *   -> Markdown rendering -> (in mountShadowFloor) Track B <pre><code> fallback hijack -> Dialogue quote coloring
  */
 export function renderFloorMarkup(processedText, macroCtx = {}) {
   let src = replaceMacros(processedText ?? '', macroCtx);
 
-  // 1. Track A (Pre-Markdown): extract bare complete HTML docs & bare <script>
-  //    interactive component blocks outside fenced code blocks into <!--ST_SANDBOX_CARD_N-->
-  const { text: afterTrackA, cards: trackACards } = extractBareFrontendCards(src);
+  const trackACards = [];
+  const codePlaceholders = [];
+
+  // 1. Pre-extract fenced code blocks FIRST (matching isFrontendHtml -> <!--ST_SANDBOX_CARD_N-->,
+  //    plain code fences -> \u0000CODEBLOCK_N\u0000), preventing Track A from colliding with fenced <!DOCTYPE>
+  src = extractFencedCodeBlocks(src, codePlaceholders, trackACards);
+
+  // 2. Track A (Pre-Markdown): extract remaining bare complete HTML docs & bare <script>
+  //    interactive component blocks outside fences into <!--ST_SANDBOX_CARD_N--> (continuing indices)
+  const { text: afterTrackA } = extractBareFrontendCards(src, trackACards);
   src = afterTrackA;
 
-  // 2. Preserve ALL fenced code blocks (```html, bare ```, ~~~, etc.) as <pre><code>
-  //    for Track B post-Markdown hijacking (aligned with JS-Slash-Runner)
-  const codePlaceholders = [];
-  src = extractFencedCodeBlocks(src, codePlaceholders);
-
-  // 2b. Preserve 4-space indented frontend HTML blocks as <pre><code> for Track B
+  // 2b. Preserve 4-space indented frontend HTML blocks as <pre><code> for Track B fallback hijack
   src = extractIndentedFrontendCodeBlocks(src, codePlaceholders);
 
   // 3. Extract remaining inline <style>...</style> blocks (for static Shadow DOM cards)
