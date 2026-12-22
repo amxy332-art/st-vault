@@ -108,6 +108,7 @@ function createBaseSettings() {
     fallbackUserName: 'User',
     readerFontSize: 16,
     readerStyle: { ...DEFAULT_READER_STYLE },
+    ungroupedRegexEnabled: {}, // { [scopeKey]: boolean } — non-destructive master switch for ungrouped rules
     opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
   };
 }
@@ -274,10 +275,51 @@ function regexSignature(rule) {
   return `${rule.characterId || ''}||${rule.findRegex || ''}||${rule.replaceString || ''}||${rule.scope || 'all'}`;
 }
 
-export function mergeCharacterRegexRules(state, characterId, incomingRules = []) {
+export function getUngroupedRegexScopeKey(bindType, characterId) {
+  return bindType === 'character' ? `char_${characterId || 'none'}` : 'global';
+}
+
+export function isUngroupedRegexEnabled(state, bindType = 'global', characterId = null) {
+  const map = state?.settings?.ungroupedRegexEnabled;
+  if (!map || typeof map !== 'object') return true;
+  const key = getUngroupedRegexScopeKey(bindType, characterId);
+  return map[key] !== false;
+}
+
+export function toggleUngroupedRegexEnabled(state, bindType = 'global', characterId = null) {
+  if (!state?.settings) return true;
+  if (!state.settings.ungroupedRegexEnabled || typeof state.settings.ungroupedRegexEnabled !== 'object') {
+    state.settings.ungroupedRegexEnabled = {};
+  }
+  const key = getUngroupedRegexScopeKey(bindType, characterId);
+  const next = state.settings.ungroupedRegexEnabled[key] === false;
+  state.settings.ungroupedRegexEnabled[key] = next;
+  return next;
+}
+
+export function toggleRegexGroupEnabled(state, groupId) {
+  const g = (state?.regexGroups || []).find(x => x.id === groupId);
+  if (!g) return null;
+  g.enabled = !(g.enabled !== false);
+  return g.enabled;
+}
+
+export function isRuleGroupEnabled(state, rule) {
+  if (!rule) return false;
+  if (rule.groupId) {
+    const g = (state?.regexGroups || []).find(x => x.id === rule.groupId);
+    if (g) return g.enabled !== false;
+  }
+  return isUngroupedRegexEnabled(state, rule.bindType, rule.characterId);
+}
+
+export function mergeCharacterRegexRules(state, characterId, incomingRules = [], options = {}) {
   if (!characterId || !Array.isArray(incomingRules) || incomingRules.length === 0) {
     return 0;
   }
+  const defaultGroupName = typeof options.defaultGroupName === 'string' ? options.defaultGroupName.trim() : '';
+  const activePresetName = typeof options.activePresetName === 'string' ? options.activePresetName.trim() : '';
+
   const normalized = normalizeImportedRegexRules(incomingRules, {
     bindType: 'character',
     characterId,
@@ -285,30 +327,97 @@ export function mergeCharacterRegexRules(state, characterId, incomingRules = [])
     source: 'imported',
   });
 
-  const existingSigs = new Set(
-    state.regexRules
-      .filter(r => r.bindType === 'character' && r.characterId === characterId)
-      .map(regexSignature)
-  );
+  const existingBySig = new Map();
+  for (const existing of state.regexRules) {
+    if (existing.bindType === 'character' && existing.characterId === characterId) {
+      existingBySig.set(regexSignature(existing), existing);
+    }
+  }
 
   let added = 0;
   for (const rule of normalized) {
+    const isPreset = rule.importOrigin === 'preset';
+    const targetGroupName = isPreset
+      ? (rule.groupName || rule.presetName || activePresetName || '预设正则')
+      : (rule.groupName || defaultGroupName || '');
+
+    let resolvedGroupId = rule.groupId || null;
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'character',
+        characterId,
+      });
+      if (grp) resolvedGroupId = grp.id;
+    }
+
+    delete rule.groupName;
+    delete rule.presetName;
+    delete rule.importOrigin;
+
     rule.bindType = 'character';
     rule.characterId = characterId;
-    rule.groupId = rule.groupId || null;
-    rule.source = rule.source || 'imported';
+    rule.groupId = resolvedGroupId;
+    rule.source = 'imported';
+
     const sig = regexSignature(rule);
-    if (!existingSigs.has(sig)) {
-      rule.order = state.regexRules.length;
-      state.regexRules.push(rule);
-      existingSigs.add(sig);
-      added++;
+    if (existingBySig.has(sig)) {
+      const prev = existingBySig.get(sig);
+      // If previously ungrouped and now carries a group, assign it cleanly
+      if (prev && !prev.groupId && resolvedGroupId) {
+        prev.groupId = resolvedGroupId;
+      }
+      continue;
     }
+
+    rule.order = state.regexRules.length;
+    state.regexRules.push(rule);
+    existingBySig.set(sig, rule);
+    added++;
   }
   return added;
 }
 
-export function createRegexGroup(state, { name, bindType = 'global', characterId = null }) {
+export function mergeGlobalRegexRules(state, incomingRules = []) {
+  if (!Array.isArray(incomingRules) || incomingRules.length === 0) {
+    return 0;
+  }
+  const normalized = normalizeImportedRegexRules(incomingRules, {
+    bindType: 'global',
+    characterId: null,
+    groupId: null,
+    source: 'imported',
+  });
+
+  let added = 0;
+  for (const rule of normalized) {
+    const targetGroupName = rule.groupName || rule.presetName || '';
+    let resolvedGroupId = rule.groupId || null;
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'global',
+        characterId: null,
+      });
+      if (grp) resolvedGroupId = grp.id;
+    }
+
+    delete rule.groupName;
+    delete rule.presetName;
+    delete rule.importOrigin;
+
+    rule.bindType = 'global';
+    rule.characterId = null;
+    rule.groupId = resolvedGroupId;
+    rule.source = 'imported';
+    rule.order = state.regexRules.length;
+    state.regexRules.push(rule);
+    added++;
+  }
+  return added;
+}
+
+export function createRegexGroup(state, { name, bindType = 'global', characterId = null, enabled = true }) {
   const clean = String(name || '').trim();
   if (!clean) return null;
   const scopedType = bindType === 'character' ? 'character' : 'global';
@@ -324,6 +433,7 @@ export function createRegexGroup(state, { name, bindType = 'global', characterId
     name: clean,
     bindType: scopedType,
     characterId: charId,
+    enabled: enabled !== false,
     order: state.regexGroups.length,
   };
   state.regexGroups.push(group);
@@ -458,6 +568,9 @@ export function normalizeVaultState(raw) {
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
   settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
+  settings.ungroupedRegexEnabled = (settings.ungroupedRegexEnabled && typeof settings.ungroupedRegexEnabled === 'object')
+    ? { ...settings.ungroupedRegexEnabled }
+    : {};
   const readerBgImage = typeof raw.readerBgImage === 'string' ? raw.readerBgImage : '';
   if (readerBgImage) {
     settings.readerStyle.hasBgImage = true;
@@ -525,6 +638,7 @@ export function normalizeVaultState(raw) {
       name: String(g.name).trim(),
       bindType: isChar ? 'character' : 'global',
       characterId: isChar ? g.characterId : null,
+      enabled: g.enabled !== false,
       order: typeof g.order === 'number' ? g.order : idx,
     });
   });
@@ -821,15 +935,24 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
           obj.targetGroup !== undefined ? obj.targetGroup : (obj.groupName || null)
         );
 
-        // v2 prefers `characterRegex`; v1 fallback reads `snapshotRegex`
+        // v2 prefers `characterRegex`; v1 fallback reads `snapshotRegex`; also support optional `presetRegex`
+        const activePresetName = typeof obj.activePresetName === 'string' ? obj.activePresetName.trim() : '';
         const rawCharRegex = Array.isArray(obj.characterRegex)
           ? obj.characterRegex
           : (Array.isArray(obj.snapshotRegex) ? obj.snapshotRegex : []);
+        const rawPresetRegex = Array.isArray(obj.presetRegex)
+          ? obj.presetRegex.map(r => (r && typeof r === 'object' ? {
+              ...r,
+              source: 'preset',
+              group: r.group || r.groupName || r.presetName || activePresetName || '预设正则',
+            } : r))
+          : [];
 
         return {
           targetCharacter: { name: charName, avatar: charAvatar },
           targetGroup: targetGroup && String(targetGroup).trim() ? String(targetGroup).trim() : null,
-          importedCharacterRegex: rawCharRegex,
+          activePresetName,
+          importedCharacterRegex: [...rawCharRegex, ...rawPresetRegex],
           archive: {
             id: genId('arch'),
             characterId: '',

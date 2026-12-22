@@ -29,9 +29,14 @@ import {
   deleteCharacterGroup,
   moveArchive,
   mergeCharacterRegexRules,
+  mergeGlobalRegexRules,
   createRegexGroup,
   renameRegexGroup,
   deleteRegexGroup,
+  toggleRegexGroupEnabled,
+  isUngroupedRegexEnabled,
+  toggleUngroupedRegexEnabled,
+  isRuleGroupEnabled,
 } from './storage.js';
 
 let state = null;
@@ -663,6 +668,10 @@ function getEffectiveRulesForArchive(archive) {
   return [...globalRules, ...charRules];
 }
 
+function getRunnableRulesForArchive(archive) {
+  return getEffectiveRulesForArchive(archive).filter(r => isRuleGroupEnabled(state, r));
+}
+
 function getCssForArchive(archive) {
   const themeId = (archive && archive.cssThemeId) || state.settings.defaultCssThemeId;
   const found = state.cssThemes.find(t => t.id === themeId) || state.cssThemes[0];
@@ -1123,17 +1132,18 @@ function renderReader() {
   $('reader-doc-title').textContent = archive.title;
   $('reader-doc-subtitle').textContent = `${charObj?.name || archive.charName || '角色'} / ${groupName} · {{user}}: ${archive.userName || 'User'} · ${msgs.length} 楼 / ${totalChars.toLocaleString()} 字`;
 
-  const allRules = getEffectiveRulesForArchive(archive);
+  const allRules = getRunnableRulesForArchive(archive);
   const charLocalRules = getCharacterLocalRules(archive.characterId);
   const activeSurfaceCount = allRules.filter(r => r.enabled && r.mode === 'surface').length;
   const activeDirectCount = allRules.filter(r => r.enabled && r.mode === 'direct').length;
+  const activeCharLocalCount = charLocalRules.filter(r => r.enabled && isRuleGroupEnabled(state, r)).length;
 
   $('reader-pipeline-badges').innerHTML = `
     <span class="badge ${state.settings.surfaceEnabled ? 'badge-surface' : ''}">
       表面处理: ${state.settings.surfaceEnabled ? `生效中 (${activeSurfaceCount} 条)` : '已暂停（显示原稿）'}
     </span>
     <span class="badge badge-direct">直接处理: ${activeDirectCount} 条</span>
-    <span class="badge">角色局部正则: ${charLocalRules.filter(r => r.enabled).length}/${charLocalRules.length} 条</span>
+    <span class="badge">角色局部正则: ${activeCharLocalCount}/${charLocalRules.length} 条</span>
   `;
 
   const { themeId, globalCss, archiveCss } = getCssForArchive(archive);
@@ -1329,7 +1339,7 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
   return `
     <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
       <div class="quick-rx-top">
-        <div style="min-width:0; flex:1;">
+        <div class="quick-rx-info">
           <div class="rule-title-row" style="margin-bottom:3px;">
             <span class="rule-name">${escapeHtml(r.name)}</span>
             <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
@@ -1337,7 +1347,7 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
           </div>
           <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
         </div>
-        <div style="display:flex; gap:5px; flex-shrink:0;">
+        <div class="quick-rx-actions">
           <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
           <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
         </div>
@@ -1377,6 +1387,11 @@ function openQuickActiveRegexModal(editingRuleId = null) {
       if (gRules.length === 0) continue;
       sections.push({
         key: `qgrp_${g.id}`,
+        groupId: g.id,
+        bindType,
+        characterId,
+        isUngrouped: false,
+        groupEnabled: g.enabled !== false,
         title: g.name,
         badgeText,
         isCharScope,
@@ -1388,6 +1403,11 @@ function openQuickActiveRegexModal(editingRuleId = null) {
     if (ungrouped.length > 0) {
       sections.push({
         key: `qgrp_ungrouped_${bindType}_${characterId || 'global'}`,
+        groupId: null,
+        bindType,
+        characterId,
+        isUngrouped: true,
+        groupEnabled: isUngroupedRegexEnabled(state, bindType, characterId),
         title: '未分组',
         badgeText,
         isCharScope,
@@ -1406,12 +1426,13 @@ function openQuickActiveRegexModal(editingRuleId = null) {
     : sections.map(sec => {
         const isCollapsed = collapsedQuickRegexGroupIds.has(sec.key);
         const enabledCount = sec.rules.filter(r => r.enabled).length;
-        const anyEnabled = enabledCount > 0;
-        const allEnabled = enabledCount === sec.rules.length;
-        const ruleIdsCsv = sec.rules.map(r => r.id).join(',');
+        const groupOn = sec.groupEnabled !== false;
+        const countLabel = groupOn
+          ? `(已开 ${enabledCount}/${sec.rules.length})`
+          : `(保留 ${enabledCount}/${sec.rules.length} 条原状态)`;
 
         return `
-          <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" style="margin-bottom:10px;">
+          <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''} ${groupOn ? '' : 'group-disabled'}" style="margin-bottom:10px;">
             <div class="regex-group-head" data-qrx-grp-collapse="${escapeHtml(sec.key)}">
               <div class="group-section-title" style="flex-wrap:wrap;">
                 <span>${isCollapsed ? '▸' : '▾'}</span>
@@ -1419,15 +1440,20 @@ function openQuickActiveRegexModal(editingRuleId = null) {
                 <span class="badge" style="${sec.isCharScope ? 'color:var(--accent); border-color:rgba(192,123,90,0.4);' : ''}">
                   ${escapeHtml(sec.badgeText)}
                 </span>
-                <span style="color:var(--text-muted); font-weight:400;">(已开 ${enabledCount}/${sec.rules.length})</span>
+                ${groupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+                <span style="color:var(--text-muted); font-weight:400;">${countLabel}</span>
               </div>
-              <button
-                type="button"
-                class="btn btn-sm ${anyEnabled ? 'btn-toggle on' : ''}"
-                data-qrx-grp-master="${escapeHtml(ruleIdsCsv)}"
-                data-qrx-grp-next="${allEnabled ? '0' : '1'}"
-                title="一键开启或停用本组全部正则"
-              >${allEnabled ? '整组停用' : '整组启用'}</button>
+              <div class="regex-group-head-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm ${groupOn ? 'btn-toggle on' : ''}"
+                  ${sec.isUngrouped
+                    ? `data-qrx-ungrouped-master="1" data-qrx-bind="${escapeHtml(sec.bindType)}" data-qrx-char="${escapeHtml(sec.characterId || '')}"`
+                    : `data-qrx-grp-master="${escapeHtml(sec.groupId)}"`}
+                  data-qrx-grp-title="${escapeHtml(sec.title)}"
+                  title="非破坏性整组总闸：关闭时保留组内每条正则各自的开关状态，重新开启后按原状态恢复"
+                >总闸: ${groupOn ? '开' : '关'}</button>
+              </div>
             </div>
             <div class="regex-group-body" style="padding:8px;">
               ${sec.rules.map(r => buildQuickRegexCardHtml(r, { charName: charObj?.name || '', scopeLabel, editingRuleId })).join('')}
@@ -1440,7 +1466,7 @@ function openQuickActiveRegexModal(editingRuleId = null) {
     title: `当前记录生效正则（共 ${effectiveRules.length} 条）`,
     bodyHtml: `
       <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
-        按分组归类展示（含未分组），支持单条或整组一键开关与快编，保存后<strong>立即刷新当前阅读渲染</strong>。
+        按分组归类展示；分组<strong>总闸</strong>为非破坏性开关（关闭时保留每条正则原勾选状态，重开即恢复），修改后<strong>立即刷新阅读渲染</strong>。
       </p>
       <div>${groupedHtml}</div>
     `,
@@ -1470,21 +1496,31 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   body.querySelectorAll('[data-qrx-grp-master]').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const ids = new Set((btn.dataset.qrxGrpMaster || '').split(',').filter(Boolean));
-      const enableTarget = btn.dataset.qrxGrpNext === '1';
-      let changed = 0;
-      for (const r of state.regexRules) {
-        if (ids.has(r.id)) {
-          r.enabled = enableTarget;
-          changed++;
-        }
-      }
-      if (changed > 0) {
-        await saveVaultState(state);
-        renderReader();
-        openQuickActiveRegexModal(editingRuleId);
-        showToast(enableTarget ? `已整组启用 ${changed} 条正则` : `已整组停用 ${changed} 条正则`);
-      }
+      const gid = btn.dataset.qrxGrpMaster;
+      const gTitle = btn.dataset.qrxGrpTitle || '分组';
+      const nowOn = toggleRegexGroupEnabled(state, gid);
+      if (nowOn === null) return;
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(editingRuleId);
+      showToast(nowOn
+        ? `已开启「${gTitle}」总闸（已按各条正则原状态恢复生效）`
+        : `已关闭「${gTitle}」总闸（已保留组内各条正则原开关状态）`);
+    });
+  });
+
+  body.querySelectorAll('[data-qrx-ungrouped-master]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const bType = btn.dataset.qrxBind || 'global';
+      const cId = btn.dataset.qrxChar || null;
+      const nowOn = toggleUngroupedRegexEnabled(state, bType, cId);
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(editingRuleId);
+      showToast(nowOn
+        ? '已开启「未分组」总闸（已按各条正则原状态恢复生效）'
+        : '已关闭「未分组」总闸（已保留组内各条正则原开关状态）');
     });
   });
 
@@ -1710,7 +1746,7 @@ function closeInPageSearch() {
 
 /* -------------------- Direct Regex Permanent Execution -------------------- */
 function runDirectRegexOnArchive(archive, { silent = false } = {}) {
-  const allRules = getEffectiveRulesForArchive(archive);
+  const allRules = getRunnableRulesForArchive(archive);
   const directRules = allRules.filter(r => r.enabled && r.mode === 'direct');
   if (directRules.length === 0) {
     if (!silent) showToast('当前没有已启用的【直接处理】正则规则，请先在正则页启用或创建');
@@ -2217,28 +2253,28 @@ function renderRegexList() {
     const gRules = scopedRules.filter(r => r.groupId === g.id);
     const isCollapsed = collapsedRegexGroupIds.has(g.id);
     const enabledCount = gRules.filter(r => r.enabled).length;
-    const allEnabled = gRules.length > 0 && enabledCount === gRules.length;
-    const anyEnabled = enabledCount > 0;
-    const ruleIdsCsv = gRules.map(r => r.id).join(',');
+    const groupOn = g.enabled !== false;
+    const countLabel = groupOn
+      ? `(已开 ${enabledCount}/${gRules.length})`
+      : `(保留 ${enabledCount}/${gRules.length} 条原状态)`;
 
     html += `
-      <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" data-rgrp-id="${escapeHtml(g.id)}">
+      <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''} ${groupOn ? '' : 'group-disabled'}" data-rgrp-id="${escapeHtml(g.id)}">
         <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(g.id)}">
-          <div class="group-section-title">
+          <div class="group-section-title" style="flex-wrap:wrap;">
             <span>${isCollapsed ? '▸' : '▾'}</span>
             <span>${escapeHtml(g.name)}</span>
-            <span style="color:var(--text-muted); font-weight:400;">(已开 ${enabledCount}/${gRules.length})</span>
+            ${groupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+            <span style="color:var(--text-muted); font-weight:400;">${countLabel}</span>
           </div>
-          <div style="display:flex; align-items:center; gap:5px;">
-            ${gRules.length > 0 ? `
-              <button
-                type="button"
-                class="btn btn-sm ${anyEnabled ? 'btn-toggle on' : ''}"
-                data-master-rgrp="${escapeHtml(ruleIdsCsv)}"
-                data-master-next="${allEnabled ? '0' : '1'}"
-                title="一键开启或停用该分组下全部正则"
-              >${allEnabled ? '整组停用' : '整组启用'}</button>
-            ` : ''}
+          <div class="regex-group-head-actions">
+            <button
+              type="button"
+              class="btn btn-sm ${groupOn ? 'btn-toggle on' : ''}"
+              data-master-rgrp-id="${escapeHtml(g.id)}"
+              data-master-rgrp-name="${escapeHtml(g.name)}"
+              title="非破坏性整组总闸：关闭时保留组内每条正则各自的开关状态，重新开启后按原状态恢复"
+            >总闸: ${groupOn ? '开' : '关'}</button>
             <button type="button" class="icon-btn" data-rename-rgrp="${escapeHtml(g.id)}">改名</button>
             <button type="button" class="icon-btn" data-del-rgrp="${escapeHtml(g.id)}" style="color:var(--danger);" title="删除分组（规则自动移至未分组）">删组</button>
           </div>
@@ -2257,27 +2293,32 @@ function renderRegexList() {
   const ungroupedKey = `__ungrouped_${bindType}_${characterId || 'global'}`;
   const isUngroupedCollapsed = collapsedRegexGroupIds.has(ungroupedKey);
   const ugEnabledCount = ungroupedRules.filter(r => r.enabled).length;
-  const ugAllEnabled = ungroupedRules.length > 0 && ugEnabledCount === ungroupedRules.length;
-  const ugAnyEnabled = ugEnabledCount > 0;
-  const ugRuleIdsCsv = ungroupedRules.map(r => r.id).join(',');
+  const ugGroupOn = isUngroupedRegexEnabled(state, bindType, characterId);
+  const ugCountLabel = ugGroupOn
+    ? `(已开 ${ugEnabledCount}/${ungroupedRules.length})`
+    : `(保留 ${ugEnabledCount}/${ungroupedRules.length} 条原状态)`;
 
   html += `
-    <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''}">
+    <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''} ${ugGroupOn ? '' : 'group-disabled'}">
       <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(ungroupedKey)}">
-        <div class="group-section-title">
+        <div class="group-section-title" style="flex-wrap:wrap;">
           <span>${isUngroupedCollapsed ? '▸' : '▾'}</span>
           <span>未分组</span>
-          <span style="color:var(--text-muted); font-weight:400;">(已开 ${ugEnabledCount}/${ungroupedRules.length})</span>
+          ${ugGroupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+          <span style="color:var(--text-muted); font-weight:400;">${ugCountLabel}</span>
         </div>
-        ${ungroupedRules.length > 0 ? `
-          <button
-            type="button"
-            class="btn btn-sm ${ugAnyEnabled ? 'btn-toggle on' : ''}"
-            data-master-rgrp="${escapeHtml(ugRuleIdsCsv)}"
-            data-master-next="${ugAllEnabled ? '0' : '1'}"
-            title="一键开启或停用未分组中的全部正则"
-          >${ugAllEnabled ? '整组停用' : '整组启用'}</button>
-        ` : ''}
+        <div class="regex-group-head-actions">
+          ${ungroupedRules.length > 0 ? `
+            <button
+              type="button"
+              class="btn btn-sm ${ugGroupOn ? 'btn-toggle on' : ''}"
+              data-master-ungrouped="1"
+              data-ug-bind="${escapeHtml(bindType)}"
+              data-ug-char="${escapeHtml(characterId || '')}"
+              title="非破坏性整组总闸：关闭时保留每条未分组正则的开关状态，重新开启后按原状态恢复"
+            >总闸: ${ugGroupOn ? '开' : '关'}</button>
+          ` : ''}
+        </div>
       </div>
       <div class="regex-group-body">
         ${ungroupedRules.length > 0
@@ -2300,26 +2341,38 @@ function renderRegexList() {
     });
   });
 
-  listEl.querySelectorAll('[data-master-rgrp]').forEach(btn => {
+  listEl.querySelectorAll('[data-master-rgrp-id]').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const ids = new Set((btn.dataset.masterRgrp || '').split(',').filter(Boolean));
-      const enableTarget = btn.dataset.masterNext === '1';
-      let changed = 0;
-      for (const r of state.regexRules) {
-        if (ids.has(r.id)) {
-          r.enabled = enableTarget;
-          changed++;
-        }
-      }
-      if (changed > 0) {
-        await saveVaultState(state);
-        renderRegexList();
-        renderArchiveList();
-        renderReader();
-        updateSandboxPreview();
-        showToast(enableTarget ? `已整组启用 ${changed} 条正则` : `已整组停用 ${changed} 条正则`);
-      }
+      const gid = btn.dataset.masterRgrpId;
+      const gName = btn.dataset.masterRgrpName || '分组';
+      const nowOn = toggleRegexGroupEnabled(state, gid);
+      if (nowOn === null) return;
+      await saveVaultState(state);
+      renderRegexList();
+      renderArchiveList();
+      renderReader();
+      updateSandboxPreview();
+      showToast(nowOn
+        ? `已开启「${gName}」总闸（已按组内各条正则原状态恢复生效）`
+        : `已关闭「${gName}」总闸（已保留组内各条正则原开关状态）`);
+    });
+  });
+
+  listEl.querySelectorAll('[data-master-ungrouped]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const bType = btn.dataset.ugBind || 'global';
+      const cId = btn.dataset.ugChar || null;
+      const nowOn = toggleUngroupedRegexEnabled(state, bType, cId);
+      await saveVaultState(state);
+      renderRegexList();
+      renderArchiveList();
+      renderReader();
+      updateSandboxPreview();
+      showToast(nowOn
+        ? '已开启「未分组」总闸（已按各条正则原状态恢复生效）'
+        : '已关闭「未分组」总闸（已保留组内各条正则原开关状态）');
     });
   });
 
@@ -2632,9 +2685,10 @@ function updateSandboxPreview() {
     userName: state.settings.fallbackUserName || '旅人',
     charName: charObj?.name || '林栖',
   };
-  const rulesToRun = bindType === 'character' && characterId
+  const rulesToRun = (bindType === 'character' && characterId
     ? [...getGlobalRegexRules(), ...getCharacterLocalRules(characterId)]
-    : getGlobalRegexRules();
+    : getGlobalRegexRules()
+  ).filter(r => isRuleGroupEnabled(state, r));
 
   const afterRegex = applyRegexPipeline(raw, rulesToRun, {
     mode: 'surface',
@@ -2849,7 +2903,7 @@ function updateReceiverUi() {
 }
 
 async function ingestNewArchiveObject(importBundle) {
-  const { archive, targetCharacter, targetGroup, importedCharacterRegex } = importBundle;
+  const { archive, targetCharacter, targetGroup, importedCharacterRegex, activePresetName } = importBundle;
   const charObj = ensureCharacter(state, targetCharacter?.name || archive.charName, targetCharacter?.avatar || '');
   const groupId = ensureCharacterGroup(charObj, targetGroup);
 
@@ -2857,8 +2911,11 @@ async function ingestNewArchiveObject(importBundle) {
   archive.groupId = groupId;
   archive.charName = archive.charName || charObj.name;
 
-  // Merge imported character-scoped regex into first-class character local regex rules
-  const addedRx = mergeCharacterRegexRules(state, charObj.id, importedCharacterRegex || []);
+  // Merge imported character-scoped & preset regex into corresponding regex groups
+  const addedRx = mergeCharacterRegexRules(state, charObj.id, importedCharacterRegex || [], {
+    defaultGroupName: charObj.name,
+    activePresetName: activePresetName || '',
+  });
 
   let autoCleaned = 0;
   if (state.settings.autoDirectOnImport) {
@@ -2875,7 +2932,7 @@ async function ingestNewArchiveObject(importBundle) {
   renderSyncStats();
 
   const groupName = getCharacterGroupName(charObj, groupId);
-  const rxHint = addedRx > 0 ? `，已入库 ${addedRx} 条角色局部正则` : '';
+  const rxHint = addedRx > 0 ? `，已按分组入库 ${addedRx} 条正则` : '';
   const cleanHint = autoCleaned > 0 ? `，自动直接清洗 ${autoCleaned} 楼` : '';
   showToast(`已归入「${charObj.name} / ${groupName}」（${archive.messages.length} 楼${rxHint}${cleanHint}）`);
 }
@@ -3107,7 +3164,7 @@ async function initApp() {
   $('btn-run-direct').addEventListener('click', () => {
     const arch = getCurrentArchive();
     if (!arch) return;
-    const directRules = getEffectiveRulesForArchive(arch).filter(r => r.enabled && r.mode === 'direct');
+    const directRules = getRunnableRulesForArchive(arch).filter(r => r.enabled && r.mode === 'direct');
     if (directRules.length === 0) {
       showToast('没有已启用的【直接处理】规则，请先前往「正则」页启用');
       return;
@@ -3434,17 +3491,11 @@ async function initApp() {
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
         if (bindType === 'character') {
-          added += mergeCharacterRegexRules(state, characterId, Array.isArray(parsed) ? parsed : [parsed]);
+          added += mergeCharacterRegexRules(state, characterId, list);
         } else {
-          const rules = normalizeImportedRegexRules(parsed, {
-            bindType: 'global',
-            characterId: null,
-            groupId: null,
-            source: 'imported',
-          });
-          state.regexRules.push(...rules);
-          added += rules.length;
+          added += mergeGlobalRegexRules(state, list);
         }
       } catch (err) {
         showToast(`解析正则文件 ${file.name} 失败`);
@@ -3456,7 +3507,7 @@ async function initApp() {
       renderArchiveList();
       renderReader();
       updateSandboxPreview();
-      showToast(`成功导入 ${added} 条${bindType === 'character' ? '角色局部' : '全局'}正则规则（位于未分组）`);
+      showToast(`成功导入 ${added} 条${bindType === 'character' ? '角色局部' : '全局'}正则规则`);
     }
     e.target.value = '';
   });

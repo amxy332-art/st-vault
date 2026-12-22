@@ -1044,34 +1044,46 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 12px 14px;
+  padding: 11px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .rule-item.disabled {
-  opacity: 0.55;
+  opacity: 0.58;
 }
 
 .rule-info {
-  flex: 1;
-  min-width: 210px;
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rule-title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 4px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .rule-name {
   font-weight: 600;
   font-size: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rule-pattern-preview {
@@ -1081,7 +1093,8 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   background: var(--bg-input);
   padding: 2px 7px;
   border-radius: 4px;
-  display: inline-block;
+  display: block;
+  width: fit-content;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1092,6 +1105,13 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.rule-actions .btn {
+  flex-shrink: 0;
 }
 
 /* Grid helpers */
@@ -1313,10 +1333,17 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
 }
 
 .regex-group-block {
+  flex-shrink: 0;
+  height: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: var(--bg-canvas);
-  overflow: hidden;
+  transition: border-color 0.16s ease, opacity 0.16s ease;
+}
+
+.regex-group-block.group-disabled {
+  border-style: dashed;
+  border-color: var(--border-strong);
 }
 
 .regex-group-head {
@@ -1324,15 +1351,42 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   padding: 9px 12px;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-subtle);
+  border-radius: calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0 0;
   cursor: pointer;
   user-select: none;
 }
 
+.regex-group-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.regex-group-head-actions .btn,
+.regex-group-head-actions .icon-btn {
+  flex-shrink: 0;
+}
+
+.regex-group-off-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
 .regex-group-block.collapsed .regex-group-head {
   border-bottom: none;
+  border-radius: calc(var(--radius-md) - 1px);
 }
 
 .regex-group-body {
@@ -1340,6 +1394,12 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: opacity 0.16s ease;
+}
+
+.regex-group-block.group-disabled .regex-group-body {
+  opacity: 0.56;
+  filter: saturate(0.72);
 }
 
 .regex-group-block.collapsed .regex-group-body {
@@ -1561,6 +1621,8 @@ body.immersive-reading .floor-jumper-widget {
   border-radius: var(--radius-md);
   padding: 10px 12px;
   margin-bottom: 9px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .quick-rx-card.disabled {
@@ -1573,6 +1635,28 @@ body.immersive-reading .floor-jumper-widget {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.quick-rx-info {
+  flex: 1 1 150px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-rx-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.quick-rx-actions .btn {
+  flex-shrink: 0;
 }
 
 .quick-rx-edit-box {

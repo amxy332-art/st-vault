@@ -164,6 +164,14 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       ? item.bindType
       : defaultBindType;
 
+    const rawGroupName = [
+      item.group,
+      item.groupName,
+      item.presetName,
+      item.folder,
+      item.category,
+    ].find(v => typeof v === 'string' && v.trim()) || '';
+
     converted.push({
       id: item.id || ('rx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)),
       name: item.name || item.scriptName || '未命名酒馆正则',
@@ -176,7 +184,10 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       bindType,
       characterId: bindType === 'character' ? (item.characterId || defaultCharacterId) : null,
       groupId: item.groupId !== undefined ? (item.groupId || null) : defaultGroupId,
-      source: item.source || defaultSource,
+      groupName: rawGroupName ? rawGroupName.trim() : '',
+      presetName: typeof item.presetName === 'string' && item.presetName.trim() ? item.presetName.trim() : '',
+      importOrigin: item.source === 'preset' ? 'preset' : 'character',
+      source: defaultSource,
       order: typeof item.order === 'number' ? item.order : converted.length,
     });
   }
