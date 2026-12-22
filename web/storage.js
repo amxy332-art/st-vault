@@ -76,7 +76,6 @@ function normalizeCharacter(charObj) {
   return {
     id,
     name,
-    avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
     note: typeof charObj?.note === 'string' ? charObj.note.trim() : '',
     pinned,
     pinnedAt,
@@ -182,7 +181,7 @@ function createInitialState() {
 
 /* -------------------- Character & Group CRUD Helpers -------------------- */
 
-export function ensureCharacter(state, charName, avatar = '') {
+export function ensureCharacter(state, charName) {
   const cleanName = String(charName || '').trim() || '未命名角色';
   const key = normKey(cleanName);
   let found = (state.characters || []).find(c => normKey(c.name) === key);
@@ -193,7 +192,6 @@ export function ensureCharacter(state, charName, avatar = '') {
     found = {
       id,
       name: cleanName,
-      avatar: avatar || '',
       note: '',
       pinned: false,
       pinnedAt: 0,
@@ -203,9 +201,6 @@ export function ensureCharacter(state, charName, avatar = '') {
       updatedAt: Date.now(),
     };
     state.characters.push(found);
-  } else if (avatar && !found.avatar) {
-    found.avatar = avatar;
-    found.updatedAt = Date.now();
   }
   return found;
 }

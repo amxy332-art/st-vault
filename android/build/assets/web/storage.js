@@ -76,7 +76,6 @@ function normalizeCharacter(charObj) {
   return {
     id,
     name,
-    avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
     note: typeof charObj?.note === 'string' ? charObj.note.trim() : '',
     pinned,
     pinnedAt,
@@ -150,6 +149,7 @@ function createBaseSettings() {
   return {
     theme: 'light',
     surfaceEnabled: true,
+    frontendCardRenderEnabled: true,
     viewMode: 'floor',
     defaultCssThemeId: 'css_tavern_warm',
     autoDirectOnImport: false,
@@ -181,7 +181,7 @@ function createInitialState() {
 
 /* -------------------- Character & Group CRUD Helpers -------------------- */
 
-export function ensureCharacter(state, charName, avatar = '') {
+export function ensureCharacter(state, charName) {
   const cleanName = String(charName || '').trim() || '未命名角色';
   const key = normKey(cleanName);
   let found = (state.characters || []).find(c => normKey(c.name) === key);
@@ -192,7 +192,6 @@ export function ensureCharacter(state, charName, avatar = '') {
     found = {
       id,
       name: cleanName,
-      avatar: avatar || '',
       note: '',
       pinned: false,
       pinnedAt: 0,
@@ -202,9 +201,6 @@ export function ensureCharacter(state, charName, avatar = '') {
       updatedAt: Date.now(),
     };
     state.characters.push(found);
-  } else if (avatar && !found.avatar) {
-    found.avatar = avatar;
-    found.updatedAt = Date.now();
   }
   return found;
 }
@@ -630,6 +626,7 @@ export function normalizeVaultState(raw) {
   }
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
+  settings.frontendCardRenderEnabled = settings.frontendCardRenderEnabled !== false;
   settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
   settings.appearancePresets = Array.isArray(settings.appearancePresets)
     ? settings.appearancePresets.map(normalizeAppearancePreset).filter(Boolean)

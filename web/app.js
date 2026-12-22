@@ -551,13 +551,11 @@ function openReaderAppearanceModal() {
   const initial = { ...getReaderStyle() };
   const initialBgImage = state?.readerBgImage || '';
   const initialBgImageId = initial.bgImageId || '';
-  const initialHideAvatars = Boolean(state?.settings?.hideCharacterAvatars);
   const initialTheme = state?.settings?.theme || 'light';
   const draft = { ...initial };
   let draftBgImage = initialBgImage;
   let draftBgImageId = initialBgImageId;
   let draftBgDirty = false;
-  let draftHideAvatars = initialHideAvatars;
 
   const isLight = state?.settings?.theme === 'light';
   const defBg = isLight ? '#f6f3ec' : '#1c222d';
@@ -669,16 +667,6 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>列表显示 · 隐藏角色头像</span>
-          </div>
-          <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; color:var(--text-primary); cursor:pointer; padding:4px 0;">
-            <input type="checkbox" id="ap-hide-avatars" ${draftHideAvatars ? 'checked' : ''} />
-            <span>开启后角色列表不渲染头像，紧凑左对齐</span>
-          </label>
-        </div>
-
-        <div class="appearance-item">
-          <div class="appearance-label-row">
             <span>对话 / 引号独立色号</span>
             <button type="button" class="btn btn-sm" id="ap-dialogue-reset" style="padding:2px 6px; font-size:11px;">跟随默认</button>
           </div>
@@ -757,7 +745,6 @@ function openReaderAppearanceModal() {
       {
         label: '恢复默认纸质风',
         onClick: async () => {
-          state.settings.hideCharacterAvatars = false;
           state.settings.activeAppearancePresetId = '';
           await saveReaderBgImage(state, '');
           applyReaderAppearance({ ...DEFAULT_READER_STYLE }, '');
@@ -770,7 +757,6 @@ function openReaderAppearanceModal() {
       {
         label: '取消',
         onClick: () => {
-          state.settings.hideCharacterAvatars = initialHideAvatars;
           applyAppTheme(initialTheme, { skipPresetAutoSwitch: true });
           applyReaderAppearance(initial, initialBgImage);
           renderArchiveList();
@@ -781,7 +767,6 @@ function openReaderAppearanceModal() {
         label: '保存外观设置',
         className: 'btn-primary',
         onClick: async () => {
-          state.settings.hideCharacterAvatars = Boolean(draftHideAvatars);
           const committedBgId = await ensureDraftBgAssetId();
           draft.bgImageId = committedBgId;
           await saveReaderBgImage(state, draftBgImage);
@@ -1214,12 +1199,6 @@ function openReaderAppearanceModal() {
     syncLive();
   });
 
-  $('ap-hide-avatars').addEventListener('change', (e) => {
-    draftHideAvatars = e.target.checked;
-    state.settings.hideCharacterAvatars = draftHideAvatars;
-    renderArchiveList();
-  });
-
   const renderFontManagerList = () => {
     const listEl = $('ap-font-list');
     if (!listEl) return;
@@ -1481,6 +1460,72 @@ function showToast(message) {
     el.style.transition = 'opacity 0.2s ease';
     setTimeout(() => el.remove(), 220);
   }, 2800);
+}
+
+async function copyTextSafely(text) {
+  const value = String(text ?? '');
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fall through to execCommand fallback for Android WebView / restricted contexts
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = value;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  ta.setSelectionRange(0, value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (_) {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function extractFloorCopyText(oneBased) {
+  const archive = getCurrentArchive();
+  if (!archive || !Array.isArray(archive.messages)) return '';
+  const idx = Math.max(0, Math.min(archive.messages.length - 1, Math.round(oneBased) - 1));
+  const floor = archive.messages[idx];
+  if (!floor) return '';
+
+  const stream = $('reader-stream');
+  const cards = stream ? stream.querySelectorAll('.floor-card') : [];
+  const card = cards[idx] || null;
+  if (card) {
+    const host = card.querySelector('.floor-shadow-host');
+    if (host && host.shadowRoot) {
+      return extractCleanFloorText(host);
+    }
+  }
+
+  const swipes = Array.isArray(floor.swipes) ? floor.swipes : [];
+  const swipeIdx = typeof floor.swipe_id === 'number' ? floor.swipe_id : 0;
+  return String((swipes[swipeIdx] !== undefined ? swipes[swipeIdx] : floor.mes) || '');
+}
+
+async function copyFloorByNumber(oneBased) {
+  const archive = getCurrentArchive();
+  if (!archive || !Array.isArray(archive.messages) || archive.messages.length === 0) return;
+  const target = Math.max(1, Math.min(archive.messages.length, Math.round(oneBased)));
+  const text = extractFloorCopyText(target);
+  if (!text) {
+    showToast(`#${target} 楼暂无可复制内容`);
+    return;
+  }
+  const ok = await copyTextSafely(text);
+  showToast(ok ? `已复制 #${target} 楼` : '复制失败，请长按正文手动复制');
 }
 
 /* -------------------- Modal Helper -------------------- */
@@ -1766,14 +1811,8 @@ function renderArchiveList() {
       return;
     }
 
-    const hideAvatars = Boolean(state.settings?.hideCharacterAvatars);
     const charOnlyHtml = matchedCharOnly.map(c => `
       <article class="st-char-card ${c.pinned ? 'is-pinned' : ''}" data-search-char-id="${escapeHtml(c.id)}">
-        ${hideAvatars ? '' : `
-          <div class="char-avatar-square">
-            ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml((c.name || '角').trim().charAt(0))}
-          </div>
-        `}
         <div class="st-char-main">
           <div class="st-char-name-row">
             <h3 class="st-char-name">${highlightPlainSnippet(c.name, rawQuery)}</h3>
@@ -1872,18 +1911,11 @@ function renderArchiveList() {
       const charArchives = state.archives.filter(a => a.characterId === c.id);
       const totalGroups = Math.max(1, (c.groups || []).length);
       const localRxCount = getCharacterLocalRules(c.id).length;
-      const initial = (c.name || '角').trim().charAt(0);
       const isPinned = Boolean(c.pinned);
       const noteText = String(c.note || '').trim();
-      const hideAvatars = Boolean(state.settings?.hideCharacterAvatars);
 
       return `
         <article class="st-char-card ${isPinned ? 'is-pinned' : ''}" data-char-id="${escapeHtml(c.id)}">
-          ${hideAvatars ? '' : `
-            <div class="char-avatar-square">
-              ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
-            </div>
-          `}
           <div class="st-char-main">
             <div class="st-char-name-row">
               <h3 class="st-char-name">${escapeHtml(c.name)}</h3>
@@ -2130,29 +2162,6 @@ function populateReaderCssDropdown(activeThemeId) {
   )).join('');
 }
 
-function copyTextToClipboard(text) {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
-  }
-  return Promise.resolve(fallbackCopyText(text));
-}
-
-function fallbackCopyText(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.left = '-9999px';
-  ta.style.top = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand('copy');
-  } finally {
-    document.body.removeChild(ta);
-  }
-}
-
 function renderReader() {
   const archive = getCurrentArchive();
   const stream = $('reader-stream');
@@ -2258,7 +2267,7 @@ function renderReader() {
         </div>
         <div class="floor-controls">
           ${swipeHtml}
-          <button type="button" class="icon-btn" data-act="copy-floor" title="复制本层可读正文（自动忽略前端卡片与折叠源码）">复制本层</button>
+          <button type="button" class="icon-btn floor-copy-btn" data-act="copy-floor" title="复制本楼正文（自动忽略前端卡片与折叠源码）">复制</button>
           <button type="button" class="icon-btn" data-act="view-raw" title="查看/编辑本楼原始文本">原文/编辑</button>
           <button type="button" class="icon-btn" data-act="del-floor" title="删除本楼">删除</button>
         </div>
@@ -2310,17 +2319,7 @@ function renderReader() {
           await saveVaultState(state);
           renderReader();
         } else if (act === 'copy-floor') {
-          const cleanText = extractCleanFloorText(hostEl);
-          if (!cleanText) {
-            showToast('本层无可复制正文');
-            return;
-          }
-          try {
-            await copyTextToClipboard(cleanText);
-            showToast('已复制本层正文');
-          } catch (_) {
-            showToast('复制失败，请手动选择复制');
-          }
+          await copyFloorByNumber(idx + 1);
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
@@ -3184,7 +3183,7 @@ function openArchiveSettingsModal(archive) {
       version: 2,
       exportedAt: new Date().toISOString(),
       title: archive.title,
-      targetCharacter: { name: ch?.name || archive.charName, avatar: ch?.avatar || '' },
+      targetCharacter: { name: ch?.name || archive.charName, avatar: '' },
       targetGroup: getCharacterGroupName(ch, archive.groupId),
       userName: archive.userName,
       cssThemeId: archive.cssThemeId,
@@ -3265,30 +3264,45 @@ function syncRegexScopeControls() {
 
 function renderRuleItemHtml(r, scopeLabel) {
   const isSurface = r.mode !== 'direct';
+  const modeText = isSurface ? '表面处理 ⇄' : '直接处理 ⇄';
+  const scopeText = scopeLabel[r.scope] || '全部楼层';
   return `
     <div class="rule-item ${r.enabled ? '' : 'disabled'}" data-rule-id="${escapeHtml(r.id)}">
-      <div class="rule-info">
-        <div class="rule-title-row">
-          <span class="rule-name">${escapeHtml(r.name)}</span>
-          <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">
-            ${isSurface ? '表面处理' : '直接处理'}
-          </span>
-          <span class="badge">${scopeLabel[r.scope] || '全部楼层'}</span>
-          ${r.source === 'imported' ? `<span class="badge" style="color:var(--accent);">导入</span>` : ''}
-        </div>
-        <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+      <div class="rule-row-top">
+        <span class="rule-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
+        <button
+          type="button"
+          class="ios-switch ${r.enabled ? 'on' : ''}"
+          data-ract="toggle-enable"
+          role="switch"
+          aria-checked="${r.enabled ? 'true' : 'false'}"
+          title="${r.enabled ? '点击停用此规则' : '点击启用此规则'}"
+        ></button>
       </div>
-      <div class="rule-actions">
-        <button type="button" class="btn btn-sm" data-ract="toggle-mode" title="在表面处理与直接处理之间切换">
-          切为${isSurface ? '直接' : '表面'}
-        </button>
-        <button type="button" class="btn btn-sm" data-ract="up" title="上移优先级">↑</button>
-        <button type="button" class="btn btn-sm" data-ract="down" title="下移优先级">↓</button>
-        <button type="button" class="btn btn-sm" data-ract="edit">编辑/分组</button>
-        <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-ract="toggle-enable">
-          ${r.enabled ? '已启用' : '已停用'}
-        </button>
-        <button type="button" class="btn btn-sm btn-danger" data-ract="delete">删</button>
+      <code class="rule-pattern-preview" title="${escapeHtml(r.findRegex)}">${escapeHtml(r.findRegex)}</code>
+      <div class="rule-row-bottom">
+        <div class="rule-pill-group">
+          <button
+            type="button"
+            class="rule-pill-btn ${isSurface ? 'pill-surface' : 'pill-direct'}"
+            data-ract="toggle-mode"
+            title="点击一键切换「表面处理 / 直接处理」"
+          >${modeText}</button>
+          <button
+            type="button"
+            class="rule-pill-btn pill-scope"
+            data-ract="cycle-scope"
+            title="点击切换生效楼层范围"
+          >${escapeHtml(scopeText)}</button>
+          ${r.source === 'imported' ? `<span class="badge" style="color:var(--accent); font-size:10.5px;">导入</span>` : ''}
+        </div>
+        <div class="rule-tool-group">
+          <button type="button" class="rule-tool-btn" data-ract="up" title="上移优先级">↑</button>
+          <button type="button" class="rule-tool-btn" data-ract="down" title="下移优先级">↓</button>
+          <button type="button" class="rule-tool-btn" data-ract="edit" title="编辑/分组">编辑</button>
+          <span class="rule-tool-divider" aria-hidden="true"></span>
+          <button type="button" class="rule-tool-btn rule-del-btn" data-ract="delete" title="删除规则">删</button>
+        </div>
       </div>
     </div>
   `;
@@ -3499,6 +3513,12 @@ function renderRegexList() {
         } else if (act === 'toggle-mode') {
           rule.mode = rule.mode === 'direct' ? 'surface' : 'direct';
           showToast(`已将「${rule.name}」切换为${rule.mode === 'direct' ? '直接处理' : '表面处理'}`);
+        } else if (act === 'cycle-scope') {
+          const order = ['all', 'ai', 'user'];
+          const names = { all: '全部楼层', ai: '仅 AI 回复', user: '仅用户' };
+          const curIdx = order.indexOf(rule.scope);
+          rule.scope = order[(curIdx + 1) % order.length];
+          showToast(`已切换范围：${names[rule.scope]}`);
         } else if (act === 'up' || act === 'down') {
           const peers = state.regexRules
             .map((item, i) => ({ item, i }))
@@ -4163,6 +4183,8 @@ async function initApp() {
           node.classList.contains('floor-controls') ||
           node.classList.contains('swipe-nav') ||
           node.classList.contains('floor-jumper-widget') ||
+          node.classList.contains('reader-floating-dock') ||
+          node.classList.contains('dock-btn') ||
           node.classList.contains('immersive-exit-fab'))
       ) {
         return true;
@@ -4331,6 +4353,13 @@ async function initApp() {
     jumperExpanded = false;
     syncFloorJumperUi(getCurrentArchive()?.messages?.length || 0);
   });
+
+  const btnJumperCopy = $('btn-jumper-copy');
+  if (btnJumperCopy) {
+    btnJumperCopy.addEventListener('click', () => {
+      copyFloorByNumber(currentVisibleFloor);
+    });
+  }
 
   $('btn-floor-prev').addEventListener('click', () => {
     jumpToFloor(currentVisibleFloor - 1, { instant: true });

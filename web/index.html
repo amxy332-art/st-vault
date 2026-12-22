@@ -150,17 +150,15 @@
             </div>
           </div>
 
-          <!-- Floating Capsule to Exit Fullscreen Immersive Mode -->
-          <button class="immersive-exit-fab" id="btn-exit-immersive" type="button" title="退出沉浸阅读模式">
-            ✕ 退出沉浸
-          </button>
-
-          <!-- Collapsible Floor Jumper Widget -->
+          <!-- Collapsible Floor Jumper Widget + Unified Floating Dock -->
           <div class="floor-jumper-widget" id="floor-jumper-widget" style="display:none;">
             <div class="floor-jumper-popover" id="floor-jumper-popover">
               <div class="floor-jumper-head">
                 <span class="floor-jumper-readout" id="floor-jumper-readout">#1 / 1 · 0%</span>
-                <button type="button" class="icon-btn" id="btn-jumper-close" title="收起跳转助手">✕</button>
+                <div class="floor-jumper-head-actions">
+                  <button type="button" class="btn btn-sm floor-jumper-copy-btn" id="btn-jumper-copy" title="复制当前楼层正文">复制本层</button>
+                  <button type="button" class="icon-btn" id="btn-jumper-close" title="收起跳转助手">✕</button>
+                </div>
               </div>
               <div class="floor-jumper-slider-wrap" id="floor-jumper-slider-wrap">
                 <div class="floor-jumper-drag-badge" id="floor-jumper-drag-badge">0%</div>
@@ -180,9 +178,14 @@
                 <button type="button" class="btn btn-sm" id="btn-floor-next" style="flex:1;">下一层 →</button>
               </div>
             </div>
-            <button type="button" class="floor-jumper-fab" id="btn-jumper-toggle" title="展开楼层跳转助手">
-              <span id="floor-jumper-fab-label">#1/1</span>
-            </button>
+            <div class="reader-floating-dock" id="reader-floating-dock">
+              <button type="button" class="dock-btn dock-floor-btn" id="btn-jumper-toggle" title="展开楼层跳转助手">
+                <span id="floor-jumper-fab-label">#1/1</span>
+              </button>
+              <button type="button" class="dock-btn dock-exit-btn" id="btn-exit-immersive" title="退出沉浸阅读模式">
+                ✕ 退出沉浸
+              </button>
+            </div>
           </div>
 
           <div class="reader-viewport" id="reader-viewport">
