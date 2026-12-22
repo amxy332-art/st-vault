@@ -14,12 +14,15 @@ import {
   DEFAULT_READER_STYLE,
   loadVaultState,
   saveVaultState,
+  saveReaderBgImage,
   downloadTextFile,
   shareBlobViaSystemSheet,
   parseArchiveFromContent,
   mergeVaultStates,
   replaceVaultStates,
   ensureCharacter,
+  toggleCharacterPin,
+  deleteCharacter,
   ensureCharacterGroup,
   createCharacterGroup,
   renameCharacterGroup,
@@ -95,19 +98,46 @@ function getReaderStyle() {
   return merged;
 }
 
-function applyReaderAppearance(overrideStyle = null) {
+function syncIndependentBgLayer(layerEl, { bgImage, bgBrightness, bgBlur }) {
+  if (!layerEl) return;
+  const hasImg = Boolean(bgImage);
+  if (hasImg) {
+    layerEl.style.backgroundImage = `url("${bgImage}")`;
+    layerEl.style.filter = `brightness(${(bgBrightness / 100).toFixed(3)}) blur(${bgBlur}px)`;
+    layerEl.style.transform = bgBlur > 0 ? `scale(${(1 + bgBlur * 0.0045).toFixed(4)})` : 'none';
+  } else {
+    layerEl.style.backgroundImage = '';
+    layerEl.style.filter = bgBrightness !== 100 ? `brightness(${(bgBrightness / 100).toFixed(3)})` : 'none';
+    layerEl.style.transform = 'none';
+  }
+}
+
+function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined) {
   const rs = overrideStyle ? Object.assign({}, DEFAULT_READER_STYLE, overrideStyle) : getReaderStyle();
+  const bgImage = overrideBgImage !== undefined ? (overrideBgImage || '') : (state?.readerBgImage || '');
+  rs.hasBgImage = Boolean(bgImage);
+
   if (state?.settings) {
     state.settings.readerStyle = rs;
     state.settings.readerFontSize = rs.fontSize;
   }
 
   const root = document.documentElement.style;
+  const rawPad = Number(rs.pagePaddingX);
   const fontSize = Math.min(26, Math.max(12, Number(rs.fontSize) || 16));
   const lineHeight = Math.min(2.4, Math.max(1.4, Number(rs.lineHeight) || 1.85));
   const paraSpacing = Math.min(2.0, Math.max(0.3, Number(rs.paraSpacing) || 0.95));
-  const pagePaddingX = Math.min(48, Math.max(8, Number(rs.pagePaddingX) || 20));
+  const pagePaddingX = Math.min(48, Math.max(4, Number.isFinite(rawPad) ? rawPad : 16));
+  const bgBrightness = Math.min(150, Math.max(15, Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100));
+  const bgBlur = Math.min(24, Math.max(0, Number.isFinite(Number(rs.bgBlur)) ? Number(rs.bgBlur) : 0));
   const fontStack = FONT_FAMILY_MAP[rs.fontFamily] || FONT_FAMILY_MAP.serif;
+
+  rs.fontSize = fontSize;
+  rs.lineHeight = lineHeight;
+  rs.paraSpacing = paraSpacing;
+  rs.pagePaddingX = pagePaddingX;
+  rs.bgBrightness = bgBrightness;
+  rs.bgBlur = bgBlur;
 
   root.setProperty('--reader-font-family', fontStack);
   root.setProperty('--reader-font-size', `${fontSize}px`);
@@ -125,6 +155,11 @@ function applyReaderAppearance(overrideStyle = null) {
   else root.removeProperty('--reader-quote-custom');
 
   document.body.classList.toggle('reader-paper-texture', Boolean(rs.paperTexture));
+  document.body.classList.toggle('reader-has-bg-image', rs.hasBgImage);
+
+  // Apply brightness & blur ONLY to independent background layers (never foreground text!)
+  syncIndependentBgLayer($('reader-bg-layer'), { bgImage, bgBrightness, bgBlur });
+  syncIndependentBgLayer($('ap-preview-bg'), { bgImage, bgBrightness, bgBlur });
 
   const readout = $('reader-font-readout');
   if (readout) readout.textContent = `${fontSize}px`;
@@ -137,9 +172,62 @@ function applyReaderFontSize(px) {
   applyReaderAppearance(rs);
 }
 
+async function readAndOptimizeBgImage(file) {
+  if (!file || !file.type || !file.type.startsWith('image/')) {
+    throw new Error('请选择有效的图片文件');
+  }
+  const rawDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+
+  // Preserve animated GIFs directly when within reasonable size
+  if (file.type === 'image/gif' && file.size <= 4.5 * 1024 * 1024) {
+    return rawDataUrl;
+  }
+
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('解码图片失败'));
+      el.src = rawDataUrl;
+    });
+
+    const maxEdge = 1920;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (!w || !h || (Math.max(w, h) <= maxEdge && file.size <= 900 * 1024)) {
+      return rawDataUrl;
+    }
+
+    const ratio = Math.min(1, maxEdge / Math.max(w, h));
+    const targetW = Math.max(1, Math.round(w * ratio));
+    const targetH = Math.max(1, Math.round(h * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.drawImage(img, 0, 0, targetW, targetH);
+
+    let out = canvas.toDataURL('image/webp', 0.85);
+    if (!out.startsWith('data:image/webp')) {
+      out = canvas.toDataURL('image/jpeg', 0.85);
+    }
+    return out;
+  } catch (_) {
+    return rawDataUrl;
+  }
+}
+
 function openReaderAppearanceModal() {
   const initial = { ...getReaderStyle() };
+  const initialBgImage = state?.readerBgImage || '';
   const draft = { ...initial };
+  let draftBgImage = initialBgImage;
+
   const isLight = state?.settings?.theme === 'light';
   const defBg = isLight ? '#f6f3ec' : '#1c222d';
   const defText = isLight ? '#26231f' : '#d6dce4';
@@ -149,12 +237,48 @@ function openReaderAppearanceModal() {
     title: '阅读外观可视化自定义',
     bodyHtml: `
       <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
-        无需编写 CSS 代码，拖动滑块或选色即可实时预览阅读效果；自定义背景/字色留空时自动跟随日间纸质风 / 夜间护眼蓝灰配色。
+        支持本地上传自定义背景图（持久化存入本地数据库，离线/重启不丢失）或调节纯色纸纹；背景亮度与模糊度仅作用于底层背景图层，前景正文始终保持清晰锐利。
       </p>
       <div class="appearance-grid">
+        <div class="appearance-item full">
+          <div class="appearance-label-row">
+            <span>自定义背景图片（独立背景层 + 离线持久化）</span>
+            <span class="appearance-val" id="ap-bg-img-status">${draftBgImage ? '已启用自定义背景图' : '未设置（当前使用纯色背景）'}</span>
+          </div>
+          <div class="appearance-bg-upload-row">
+            <div class="appearance-bg-info">
+              <div class="appearance-bg-thumb" id="ap-bg-thumb">${draftBgImage ? '' : '无图'}</div>
+              <span style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
+                从本机相册或文件夹选择壁纸，可配合下方滑块调节背景明暗与景深模糊。
+              </span>
+            </div>
+            <div style="display:flex; gap:6px; flex-shrink:0;">
+              <input type="file" id="ap-bg-file-input" accept="image/*" style="display:none;" />
+              <button type="button" class="btn btn-sm btn-primary" id="ap-btn-upload-bg">上传本地图片</button>
+              <button type="button" class="btn btn-sm" id="ap-btn-clear-bg" ${draftBgImage ? '' : 'disabled'}>清除图片</button>
+            </div>
+          </div>
+          <div class="appearance-bg-sliders">
+            <div>
+              <div class="appearance-label-row" style="margin-bottom:4px;">
+                <span>背景亮度</span>
+                <span class="appearance-val" id="ap-bg-bright-val">${draft.bgBrightness}%</span>
+              </div>
+              <input type="range" id="ap-bg-brightness" class="appearance-range" min="15" max="150" step="1" value="${draft.bgBrightness}" />
+            </div>
+            <div>
+              <div class="appearance-label-row" style="margin-bottom:4px;">
+                <span>背景模糊度</span>
+                <span class="appearance-val" id="ap-bg-blur-val">${draft.bgBlur}px</span>
+              </div>
+              <input type="range" id="ap-bg-blur" class="appearance-range" min="0" max="24" step="0.5" value="${draft.bgBlur}" />
+            </div>
+          </div>
+        </div>
+
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>正文背景色</span>
+            <span>纯色底色</span>
             <button type="button" class="btn btn-sm" id="ap-bg-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
           </div>
           <div class="appearance-color-row">
@@ -163,7 +287,7 @@ function openReaderAppearanceModal() {
           </div>
           <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-top:2px;">
             <input type="checkbox" id="ap-paper-tex" ${draft.paperTexture ? 'checked' : ''} />
-            <span>开启细微纸纹质感</span>
+            <span>纯色模式下开启细微纸纹</span>
           </label>
         </div>
 
@@ -226,23 +350,27 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>页面左右边距</span>
+            <span>正文左右内边距</span>
             <span class="appearance-val" id="ap-pad-val">${draft.pagePaddingX}px</span>
           </div>
-          <input type="range" id="ap-page-pad" class="appearance-range" min="8" max="48" step="2" value="${draft.pagePaddingX}" />
+          <input type="range" id="ap-page-pad" class="appearance-range" min="4" max="48" step="2" value="${draft.pagePaddingX}" />
         </div>
       </div>
 
       <div class="appearance-preview-card">
-        <p>雨丝在旧书店的木格窗外轻轻滑落，台灯投下一圈克制而温润的光晕。</p>
-        <p><span class="pv-quote">“坐下喝杯热茶吧，这些记录我替你妥善收好了。”</span>她将那本线装册子轻轻推过桌沿。</p>
+        <div class="appearance-preview-bg" id="ap-preview-bg" aria-hidden="true"></div>
+        <div class="appearance-preview-content">
+          <p>雨丝在旧书店的木格窗外轻轻滑落，台灯投下一圈克制而温润的光晕。</p>
+          <p><span class="pv-quote">“坐下喝杯热茶吧，这些记录我替你妥善收好了。”</span>她将那本线装册子轻轻推过桌沿。</p>
+        </div>
       </div>
     `,
     footerButtons: [
       {
         label: '恢复默认纸质风',
         onClick: async () => {
-          applyReaderAppearance({ ...DEFAULT_READER_STYLE });
+          await saveReaderBgImage(state, '');
+          applyReaderAppearance({ ...DEFAULT_READER_STYLE }, '');
           await saveVaultState(state);
           closeModal();
           showToast('已恢复默认纸质书阅读外观');
@@ -251,7 +379,7 @@ function openReaderAppearanceModal() {
       {
         label: '取消',
         onClick: () => {
-          applyReaderAppearance(initial);
+          applyReaderAppearance(initial, initialBgImage);
           closeModal();
         },
       },
@@ -259,16 +387,75 @@ function openReaderAppearanceModal() {
         label: '保存外观设置',
         className: 'btn-primary',
         onClick: async () => {
-          applyReaderAppearance(draft);
+          await saveReaderBgImage(state, draftBgImage);
+          applyReaderAppearance(draft, draftBgImage);
           await saveVaultState(state);
           closeModal();
-          showToast('已保存阅读外观设置');
+          showToast('已保存阅读外观与背景设置');
         },
       },
     ],
   });
 
-  const syncLive = () => applyReaderAppearance(draft);
+  const syncBgThumbUi = () => {
+    const thumb = $('ap-bg-thumb');
+    const status = $('ap-bg-img-status');
+    const clearBtn = $('ap-btn-clear-bg');
+    if (thumb) {
+      if (draftBgImage) {
+        thumb.style.backgroundImage = `url("${draftBgImage}")`;
+        thumb.textContent = '';
+      } else {
+        thumb.style.backgroundImage = '';
+        thumb.textContent = '无图';
+      }
+    }
+    if (status) {
+      status.textContent = draftBgImage ? '已启用自定义背景图' : '未设置（当前使用纯色背景）';
+    }
+    if (clearBtn) {
+      clearBtn.disabled = !draftBgImage;
+    }
+  };
+
+  const syncLive = () => applyReaderAppearance(draft, draftBgImage);
+  syncBgThumbUi();
+  syncLive();
+
+  $('ap-btn-upload-bg').addEventListener('click', () => $('ap-bg-file-input').click());
+  $('ap-bg-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      draftBgImage = await readAndOptimizeBgImage(file);
+      draft.hasBgImage = true;
+      syncBgThumbUi();
+      syncLive();
+      showToast('已载入背景图预览，点击「保存外观设置」即可永久保存');
+    } catch (err) {
+      showToast(err.message || '图片加载失败');
+    }
+  });
+
+  $('ap-btn-clear-bg').addEventListener('click', () => {
+    draftBgImage = '';
+    draft.hasBgImage = false;
+    syncBgThumbUi();
+    syncLive();
+  });
+
+  $('ap-bg-brightness').addEventListener('input', (e) => {
+    draft.bgBrightness = Number(e.target.value);
+    $('ap-bg-bright-val').textContent = `${draft.bgBrightness}%`;
+    syncLive();
+  });
+
+  $('ap-bg-blur').addEventListener('input', (e) => {
+    draft.bgBlur = Number(e.target.value);
+    $('ap-bg-blur-val').textContent = `${draft.bgBlur}px`;
+    syncLive();
+  });
 
   $('ap-bg-color').addEventListener('input', (e) => {
     draft.bgColor = e.target.value;
@@ -655,7 +842,7 @@ function renderArchiveList() {
     selectedCharacterId = null;
   }
 
-  // 2. Level 1: Character List View
+  // 2. Level 1: Character List View (SillyTavern-inspired square avatar + multi-pin + delete with confirm)
   if (!selectedCharacterId) {
     charNavBar.style.display = 'none';
     if (!state.characters || state.characters.length === 0) {
@@ -663,27 +850,66 @@ function renderArchiveList() {
       return;
     }
 
-    container.innerHTML = state.characters.map(c => {
+    const sortedCharacters = [...state.characters].sort((a, b) => {
+      const ap = Boolean(a.pinned);
+      const bp = Boolean(b.pinned);
+      if (ap !== bp) return bp ? 1 : -1;
+      if (ap && bp) return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+      return 0;
+    });
+
+    container.innerHTML = sortedCharacters.map(c => {
       const charArchives = state.archives.filter(a => a.characterId === c.id);
-      const customGroups = (c.groups || []).filter(g => !g.isDefault);
+      const totalGroups = Math.max(1, (c.groups || []).length);
       const localRxCount = getCharacterLocalRules(c.id).length;
       const initial = (c.name || '角').trim().charAt(0);
+      const isPinned = Boolean(c.pinned);
 
       return `
-        <article class="archive-card" data-char-id="${escapeHtml(c.id)}">
-          <div class="avatar-circle">
+        <article class="st-char-card ${isPinned ? 'is-pinned' : ''}" data-char-id="${escapeHtml(c.id)}">
+          <div class="char-avatar-square">
             ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
           </div>
-          <div class="archive-card-body">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
-              <h3 class="archive-card-title" style="margin:0;">${escapeHtml(c.name)}</h3>
-              <span style="font-size:12px; color:var(--text-muted);">›</span>
+          <div class="st-char-main">
+            <div class="st-char-name-row">
+              <h3 class="st-char-name">${escapeHtml(c.name)}</h3>
+              ${isPinned ? '<span class="char-pin-badge">置顶</span>' : ''}
             </div>
-            <div class="archive-card-meta" style="margin-top:6px;">
-              <span class="meta-tag">${charArchives.length} 篇记录</span>
-              ${customGroups.length > 0 ? `<span>${customGroups.length} 个分组</span>` : ''}
-              ${localRxCount > 0 ? `<button type="button" class="icon-btn" data-jump-char-rx="${escapeHtml(c.id)}" style="padding:1px 6px; font-size:11px; color:var(--accent);" title="查看该角色的局部正则">局部正则 ${localRxCount}</button>` : ''}
+            <div class="st-char-stats">
+              <span>${charArchives.length} 篇记录</span>
+              <span class="stat-dot">·</span>
+              <span>${totalGroups} 个分组</span>
+              ${localRxCount > 0 ? `<button type="button" class="char-rx-link" data-jump-char-rx="${escapeHtml(c.id)}" title="查看该角色的局部正则">正则 ${localRxCount}</button>` : ''}
             </div>
+          </div>
+          <div class="st-char-actions">
+            <button
+              type="button"
+              class="char-action-btn pin-btn ${isPinned ? 'active' : ''}"
+              data-pin-char="${escapeHtml(c.id)}"
+              title="${isPinned ? '取消置顶角色' : '置顶角色'}"
+              aria-label="${isPinned ? '取消置顶角色' : '置顶角色'}"
+            >
+              <svg viewBox="0 0 24 24" fill="${isPinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 17v5"/>
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z"/>
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="char-action-btn del-btn"
+              data-del-char="${escapeHtml(c.id)}"
+              title="删除该角色及其下所有记录"
+              aria-label="删除角色"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18"/>
+                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>
+                <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                <line x1="10" y1="11" x2="10" y2="17"/>
+                <line x1="14" y1="11" x2="14" y2="17"/>
+              </svg>
+            </button>
           </div>
         </article>
       `;
@@ -691,6 +917,73 @@ function renderArchiveList() {
 
     container.querySelectorAll('[data-char-id]').forEach(card => {
       card.addEventListener('click', () => openCharacterGroupsView(card.dataset.charId));
+    });
+
+    container.querySelectorAll('[data-pin-char]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const charId = btn.dataset.pinChar;
+        const ch = getCharacterById(charId);
+        if (!ch) return;
+        const nowPinned = toggleCharacterPin(state, charId);
+        await saveVaultState(state);
+        renderArchiveList();
+        showToast(nowPinned ? `已置顶角色「${ch.name}」` : `已取消置顶「${ch.name}」`);
+      });
+    });
+
+    container.querySelectorAll('[data-del-char]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ch = getCharacterById(btn.dataset.delChar);
+        if (!ch) return;
+        const charArchives = state.archives.filter(a => a.characterId === ch.id);
+        const totalFloors = charArchives.reduce((sum, a) => sum + (a.messages?.length || 0), 0);
+        const customGroupsCount = (ch.groups || []).filter(g => !g.isDefault).length;
+        const localRxCount = getCharacterLocalRules(ch.id).length;
+
+        const details = [`${charArchives.length} 篇聊天记录（共 ${totalFloors} 楼）`];
+        if (customGroupsCount > 0) details.push(`${customGroupsCount} 个自定义分组`);
+        if (localRxCount > 0) details.push(`${localRxCount} 条角色局部正则`);
+
+        openModal({
+          title: `确认删除角色「${ch.name}」？`,
+          bodyHtml: `
+            <div style="background:var(--danger-soft); border:1px solid hsla(4, 66%, 56%, 0.35); border-radius:var(--radius-md); padding:12px 14px; margin-bottom:10px;">
+              <div style="font-weight:650; color:var(--danger); margin-bottom:4px;">高危操作警示：将同步清理该角色下全部数据</div>
+              <div style="font-size:13px; line-height:1.6; color:var(--text-primary);">
+                确认删除角色 <strong>「${escapeHtml(ch.name)}」</strong> 吗？<br />
+                删除后将一并永久清理其下的 <strong>${escapeHtml(details.join('、'))}</strong>，此操作不可撤销！
+              </div>
+            </div>
+          `,
+          footerButtons: [
+            { label: '取消', onClick: closeModal },
+            {
+              label: '确认删除角色',
+              className: 'btn-danger',
+              onClick: async () => {
+                const res = deleteCharacter(state, ch.id);
+                if (selectedCharacterId === ch.id) {
+                  selectedCharacterId = null;
+                }
+                if (regexSelectedCharId === ch.id) {
+                  regexSelectedCharId = state.characters[0]?.id || null;
+                }
+                if (!state.archives.some(a => a.id === currentArchiveId)) {
+                  currentArchiveId = state.archives[0]?.id || null;
+                }
+                await saveVaultState(state);
+                closeModal();
+                renderArchiveList();
+                renderReader();
+                renderSyncStats();
+                showToast(`已删除角色「${ch.name}」及其下 ${res ? res.removedArchivesCount : 0} 篇记录`);
+              },
+            },
+          ],
+        });
+      });
     });
 
     container.querySelectorAll('[data-jump-char-rx]').forEach(btn => {
@@ -2407,6 +2700,7 @@ async function applyParsedBackupObject(parsed, mode) {
   }
   currentArchiveId = state.archives[0]?.id || null;
   selectedCharacterId = null;
+  await saveReaderBgImage(state, state.readerBgImage || '');
   applyAppTheme(state.settings.theme);
   applyReaderAppearance();
   syncOpsDrawerUi();
@@ -2417,7 +2711,8 @@ async function applyParsedBackupObject(parsed, mode) {
 }
 
 function openTextBackupModal() {
-  const fullJson = JSON.stringify(buildFullBackupObject());
+  const textSafeObj = { ...buildFullBackupObject(), readerBgImage: '' };
+  const fullJson = JSON.stringify(textSafeObj);
   openModal({
     title: '复制 / 粘贴全量备份码（免文件下载迁移）',
     bodyHtml: `

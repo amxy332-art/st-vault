@@ -12,6 +12,7 @@ export const DEFAULT_GROUP_NAME = '默认分组';
 const DB_NAME = 'st_vault_indexeddb';
 const STORE_NAME = 'kv_store';
 const STATE_KEY = 'vault_state_v1';
+const READER_BG_KEY = 'reader_bg_image_v1';
 
 function genId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -63,10 +64,17 @@ function normalizeCharacter(charObj) {
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     .map((g, idx) => ({ ...g, isDefault: false, order: idx + 1 }));
 
+  const pinned = Boolean(charObj?.pinned);
+  const pinnedAt = pinned
+    ? (typeof charObj?.pinnedAt === 'number' && charObj.pinnedAt > 0 ? charObj.pinnedAt : Date.now())
+    : 0;
+
   return {
     id,
     name,
     avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
+    pinned,
+    pinnedAt,
     defaultGroupId: defaultGroup.id,
     groups: [defaultGroup, ...sortedCustom],
     createdAt: charObj?.createdAt || Date.now(),
@@ -77,13 +85,16 @@ function normalizeCharacter(charObj) {
 export const DEFAULT_READER_STYLE = {
   bgColor: '',          // '' = follow theme default (warm paper / night slate-blue)
   paperTexture: true,   // subtle paper grain texture
+  hasBgImage: false,    // whether a custom local background image is active
+  bgBrightness: 100,    // 15..150 (%) — applied ONLY to independent background layer
+  bgBlur: 0,            // 0..24 (px) — applied ONLY to independent background layer
   textColor: '',        // '' = follow theme ink default
   quoteColor: '',       // '' = follow theme crimson/brick default
   fontFamily: 'serif',  // 'serif' | 'sans' | 'system'
   fontSize: 16,         // 12..26 px
   lineHeight: 1.85,     // 1.4..2.4
   paraSpacing: 0.95,    // 0.3..2.0 em
-  pagePaddingX: 20,     // 8..48 px
+  pagePaddingX: 16,     // 4..48 px
 };
 
 function createBaseSettings() {
@@ -127,6 +138,8 @@ export function ensureCharacter(state, charName, avatar = '') {
       id,
       name: cleanName,
       avatar: avatar || '',
+      pinned: false,
+      pinnedAt: 0,
       defaultGroupId: defGroup.id,
       groups: [defGroup],
       createdAt: Date.now(),
@@ -138,6 +151,37 @@ export function ensureCharacter(state, charName, avatar = '') {
     found.updatedAt = Date.now();
   }
   return found;
+}
+
+export function toggleCharacterPin(state, characterId) {
+  const character = (state.characters || []).find(c => c.id === characterId);
+  if (!character) return null;
+  character.pinned = !Boolean(character.pinned);
+  character.pinnedAt = character.pinned ? Date.now() : 0;
+  character.updatedAt = Date.now();
+  return character.pinned;
+}
+
+export function deleteCharacter(state, characterId) {
+  const idx = (state.characters || []).findIndex(c => c.id === characterId);
+  if (idx === -1) return null;
+  const [removedChar] = state.characters.splice(idx, 1);
+
+  const prevArchCount = (state.archives || []).length;
+  state.archives = (state.archives || []).filter(a => a.characterId !== characterId);
+  const removedArchivesCount = prevArchCount - state.archives.length;
+
+  state.regexGroups = (state.regexGroups || []).filter(
+    g => !(g.bindType === 'character' && g.characterId === characterId)
+  );
+  state.regexRules = (state.regexRules || []).filter(
+    r => !(r.bindType === 'character' && r.characterId === characterId)
+  );
+
+  return {
+    character: removedChar,
+    removedArchivesCount,
+  };
 }
 
 export function ensureCharacterGroup(character, groupName) {
@@ -413,6 +457,12 @@ export function normalizeVaultState(raw) {
   }
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
+  settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
+  const readerBgImage = typeof raw.readerBgImage === 'string' ? raw.readerBgImage : '';
+  if (readerBgImage) {
+    settings.readerStyle.hasBgImage = true;
+  }
+
   const cssThemes = Array.isArray(raw.cssThemes) && raw.cssThemes.length > 0
     ? raw.cssThemes
     : structuredClone(DEFAULT_CSS_THEMES);
@@ -425,6 +475,7 @@ export function normalizeVaultState(raw) {
     type: 'st_vault_full_backup',
     version: 2,
     settings,
+    readerBgImage,
     characters,
     archives: [],
     regexGroups: [],
@@ -517,6 +568,52 @@ function openIdb() {
   });
 }
 
+export async function loadReaderBgImage(fallbackFromState = '') {
+  try {
+    const db = await openIdb();
+    const saved = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(READER_BG_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (typeof saved === 'string' && saved.startsWith('data:image/')) {
+      return saved;
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB loadReaderBgImage fallback:', e);
+  }
+  if (typeof fallbackFromState === 'string' && fallbackFromState.startsWith('data:image/')) {
+    return fallbackFromState;
+  }
+  return '';
+}
+
+export async function saveReaderBgImage(state, dataUrl) {
+  const clean = typeof dataUrl === 'string' && dataUrl.startsWith('data:image/') ? dataUrl : '';
+  if (state) {
+    state.readerBgImage = clean;
+    if (state.settings?.readerStyle) {
+      state.settings.readerStyle.hasBgImage = Boolean(clean);
+    }
+  }
+  try {
+    const db = await openIdb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      if (clean) {
+        tx.objectStore(STORE_NAME).put(clean, READER_BG_KEY);
+      } else {
+        tx.objectStore(STORE_NAME).delete(READER_BG_KEY);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB saveReaderBgImage error:', e);
+  }
+}
+
 export async function loadVaultState() {
   // 1. Prefer Android Native File Storage when running inside APK
   if (window.AndroidBridge && typeof window.AndroidBridge.loadVaultJson === 'function') {
@@ -525,6 +622,9 @@ export async function loadVaultState() {
       if (raw && raw.trim().startsWith('{')) {
         const parsed = JSON.parse(raw);
         const normalized = normalizeVaultState(parsed);
+        const bgImg = await loadReaderBgImage(normalized.readerBgImage);
+        normalized.readerBgImage = bgImg;
+        normalized.settings.readerStyle.hasBgImage = Boolean(bgImg);
         if (!parsed.version || parsed.version < 2) {
           await saveVaultState(normalized);
         }
@@ -546,6 +646,9 @@ export async function loadVaultState() {
     });
     if (saved && typeof saved === 'object') {
       const normalized = normalizeVaultState(saved);
+      const bgImg = await loadReaderBgImage(normalized.readerBgImage);
+      normalized.readerBgImage = bgImg;
+      normalized.settings.readerStyle.hasBgImage = Boolean(bgImg);
       if (!saved.version || saved.version < 2) {
         await saveVaultState(normalized);
       }
@@ -831,7 +934,17 @@ export function mergeVaultStates(current, incomingRaw) {
   const merged = structuredClone(normalizeVaultState(current));
 
   if (incomingRaw && incomingRaw.settings) {
-    merged.settings = { ...merged.settings, ...incomingRaw.settings };
+    merged.settings = {
+      ...merged.settings,
+      ...incomingRaw.settings,
+      readerStyle: {
+        ...(merged.settings?.readerStyle || DEFAULT_READER_STYLE),
+        ...(incomingRaw.settings?.readerStyle || {}),
+      },
+    };
+  }
+  if (incomingRaw && typeof incomingRaw.readerBgImage === 'string' && incomingRaw.readerBgImage) {
+    merged.readerBgImage = incomingRaw.readerBgImage;
   }
 
   // Normalize incoming (automatically migrates v1 backups to v2!)
@@ -853,6 +966,10 @@ export function mergeVaultStates(current, incomingRaw) {
     } else {
       charIdRemap.set(incChar.id, targetChar.id);
       if (incChar.avatar && !targetChar.avatar) targetChar.avatar = incChar.avatar;
+      if (incChar.pinned && !targetChar.pinned) {
+        targetChar.pinned = true;
+        targetChar.pinnedAt = incChar.pinnedAt || Date.now();
+      }
       for (const g of incChar.groups) {
         if (g.isDefault) {
           groupIdRemap.set(g.id, targetChar.defaultGroupId);
@@ -927,7 +1044,17 @@ export function mergeVaultStates(current, incomingRaw) {
 export function replaceVaultStates(current, incomingRaw) {
   if (incomingRaw && incomingRaw.type === 'st_vault_config_backup') {
     const base = normalizeVaultState(current);
-    const nextSettings = { ...base.settings, ...(incomingRaw.settings || {}) };
+    const nextSettings = {
+      ...base.settings,
+      ...(incomingRaw.settings || {}),
+      readerStyle: {
+        ...(base.settings?.readerStyle || DEFAULT_READER_STYLE),
+        ...(incomingRaw.settings?.readerStyle || {}),
+      },
+    };
+    const nextBgImage = typeof incomingRaw.readerBgImage === 'string' && incomingRaw.readerBgImage
+      ? incomingRaw.readerBgImage
+      : base.readerBgImage;
     const nextCss = Array.isArray(incomingRaw.cssThemes) && incomingRaw.cssThemes.length > 0
       ? incomingRaw.cssThemes
       : base.cssThemes;
@@ -944,6 +1071,7 @@ export function replaceVaultStates(current, incomingRaw) {
     return normalizeVaultState({
       ...base,
       settings: nextSettings,
+      readerBgImage: nextBgImage,
       cssThemes: nextCss,
       regexGroups: [...incomingGlobalGroups, ...existingCharGroups],
       regexRules: [...incomingGlobalRules, ...existingCharRules],
