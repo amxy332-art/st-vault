@@ -1,0 +1,2643 @@
+/* ==========================================================================
+   ST Vault — Main Application Controller
+   ========================================================================== */
+
+import {
+  applyRegexPipeline,
+  normalizeImportedRegexRules,
+  renderFloorMarkup,
+  mountShadowFloor,
+} from './engine.js';
+import { SANDBOX_SAMPLE_TEXT } from './presets.js';
+import {
+  DEFAULT_GROUP_NAME,
+  loadVaultState,
+  saveVaultState,
+  downloadTextFile,
+  shareBlobViaSystemSheet,
+  parseArchiveFromContent,
+  mergeVaultStates,
+  replaceVaultStates,
+  ensureCharacter,
+  ensureCharacterGroup,
+  createCharacterGroup,
+  renameCharacterGroup,
+  deleteCharacterGroup,
+  moveArchive,
+  mergeCharacterRegexRules,
+  createRegexGroup,
+  renameRegexGroup,
+  deleteRegexGroup,
+} from './storage.js';
+
+let state = null;
+let currentArchiveId = null;
+let selectedCharacterId = null; // null = Character List; non-null = inside Character Groups view
+const collapsedArchiveGroupIds = new Set();
+let searchQuery = '';
+
+let regexBindTab = 'global'; // 'global' | 'character'
+let regexSelectedCharId = null;
+let regexTabFilter = 'all';
+const collapsedRegexGroupIds = new Set();
+
+let renderedFloorLimit = 60;
+let receiverOnline = false;
+let vaultImportMode = 'merge'; // 'merge' | 'replace'
+
+// Reader In-Page Search & Floor Jumper State
+let inPageSearchOpen = false;
+let inPageSearchQuery = '';
+let inPageMatchMarks = [];
+let inPageActiveIdx = -1;
+let currentVisibleFloor = 1;
+let jumperExpanded = false;
+
+const $ = (id) => document.getElementById(id);
+
+function isOpsDrawerCollapsed() {
+  if (typeof state?.settings?.opsCollapsed === 'boolean') {
+    return state.settings.opsCollapsed;
+  }
+  // Auto-collapse on narrow mobile screens so reading area isn't crowded
+  return window.innerWidth <= 840;
+}
+
+function syncOpsDrawerUi() {
+  const collapsed = isOpsDrawerCollapsed();
+  const drawer = $('reader-ops-drawer');
+  const toggleBtn = $('btn-toggle-ops-drawer');
+  if (drawer) drawer.classList.toggle('collapsed', collapsed);
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+    toggleBtn.textContent = collapsed ? '操作台 ▾' : '收起 ▴';
+    toggleBtn.classList.toggle('btn-toggle', !collapsed);
+    toggleBtn.classList.toggle('on', !collapsed);
+  }
+}
+
+function applyReaderFontSize(px) {
+  const clamped = Math.min(24, Math.max(12, Number(px) || 15));
+  state.settings.readerFontSize = clamped;
+  document.documentElement.style.setProperty('--reader-font-size', `${clamped}px`);
+  const readout = $('reader-font-readout');
+  if (readout) readout.textContent = `${clamped}px`;
+}
+
+function setImmersiveMode(active) {
+  document.body.classList.toggle('immersive-reading', Boolean(active));
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(message) {
+  const stack = $('toast-stack');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 2800);
+}
+
+/* -------------------- Modal Helper -------------------- */
+function openModal({ title, bodyHtml, footerButtons = [] }) {
+  $('modal-title').textContent = title;
+  $('modal-body').innerHTML = bodyHtml;
+  const footer = $('modal-footer');
+  footer.innerHTML = '';
+  for (const btnCfg of footerButtons) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `btn ${btnCfg.className || ''}`;
+    b.textContent = btnCfg.label;
+    b.addEventListener('click', () => btnCfg.onClick());
+    footer.appendChild(b);
+  }
+  $('modal-backdrop').classList.add('open');
+}
+
+function closeModal() {
+  $('modal-backdrop').classList.remove('open');
+}
+
+/* -------------------- Theme & Navigation -------------------- */
+function applyAppTheme(theme) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  $('theme-label').textContent = next === 'light' ? '日间' : '夜间';
+  state.settings.theme = next;
+  if (window.AndroidBridge && typeof window.AndroidBridge.syncSystemBarTheme === 'function') {
+    document.body.classList.add('is-native-android');
+    window.AndroidBridge.syncSystemBarTheme(next === 'light');
+  }
+}
+
+function switchMainView(targetViewId) {
+  document.querySelectorAll('.view-pane').forEach(p => {
+    p.classList.toggle('active', p.id === targetViewId);
+  });
+  document.querySelectorAll('.side-rail .nav-btn[data-target]').forEach(b => {
+    b.classList.toggle('active', b.dataset.target === targetViewId);
+  });
+  if (targetViewId === 'view-regex') {
+    renderRegexList();
+    updateSandboxPreview();
+  } else if (targetViewId === 'view-css') {
+    renderCssStudio();
+  } else if (targetViewId === 'view-sync') {
+    renderSyncStats();
+  } else if (targetViewId === 'view-library') {
+    renderReader();
+  }
+}
+
+/* -------------------- 3-Level Library: Character > Group > Archive -------------------- */
+function getCurrentArchive() {
+  return state.archives.find(a => a.id === currentArchiveId) || null;
+}
+
+function getCharacterById(charId) {
+  return (state.characters || []).find(c => c.id === charId) || null;
+}
+
+function getCharacterGroupName(character, groupId) {
+  if (!character) return DEFAULT_GROUP_NAME;
+  const g = (character.groups || []).find(x => x.id === groupId);
+  return g ? g.name : DEFAULT_GROUP_NAME;
+}
+
+function getCharacterLocalRules(charId) {
+  if (!charId) return [];
+  return (state.regexRules || []).filter(r => r.bindType === 'character' && r.characterId === charId);
+}
+
+function getGlobalRegexRules() {
+  return (state.regexRules || []).filter(r => r.bindType !== 'character');
+}
+
+function getEffectiveRulesForArchive(archive) {
+  const globalRules = getGlobalRegexRules();
+  if (!archive) return globalRules;
+  const charRules = getCharacterLocalRules(archive.characterId);
+  return [...globalRules, ...charRules];
+}
+
+function getCssForArchive(archive) {
+  const themeId = (archive && archive.cssThemeId) || state.settings.defaultCssThemeId;
+  const found = state.cssThemes.find(t => t.id === themeId) || state.cssThemes[0];
+  return {
+    themeId: found ? found.id : '',
+    globalCss: found ? found.css : '',
+    archiveCss: (archive && archive.customCss) || '',
+  };
+}
+
+function openCharacterGroupsView(charId) {
+  selectedCharacterId = charId;
+  const charObj = getCharacterById(charId);
+  // Default group is ALWAYS expanded directly; custom groups start collapsed when entering character
+  collapsedArchiveGroupIds.clear();
+  if (charObj) {
+    for (const g of charObj.groups || []) {
+      if (!g.isDefault) collapsedArchiveGroupIds.add(g.id);
+    }
+  }
+  renderArchiveList();
+}
+
+function renderArchiveCardHtml(a, { showBreadcrumb = false } = {}) {
+  const floorCount = (a.messages || []).length;
+  const lastMsg = floorCount > 0 ? a.messages[floorCount - 1].mes : '暂无内容';
+  const cleanPreview = (lastMsg || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 72);
+  const charObj = getCharacterById(a.characterId);
+  const groupName = getCharacterGroupName(charObj, a.groupId);
+  const selectedClass = a.id === currentArchiveId ? 'selected' : '';
+
+  return `
+    <article class="archive-card ${selectedClass}" data-arch-id="${escapeHtml(a.id)}">
+      <div class="archive-card-body">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+          <h3 class="archive-card-title" style="margin:0;">${escapeHtml(a.title)}</h3>
+          <button type="button" class="icon-btn" data-arch-edit="${escapeHtml(a.id)}" title="重命名 / 移动位置" style="font-size:11.5px; flex-shrink:0;">管理</button>
+        </div>
+        <p class="archive-card-preview" style="margin-top:3px;">${escapeHtml(cleanPreview || '空记录')}</p>
+        <div class="archive-card-meta">
+          ${showBreadcrumb ? `<span class="meta-tag">${escapeHtml(charObj?.name || a.charName || '未命名')} / ${escapeHtml(groupName)}</span>` : ''}
+          <span>${floorCount} 楼</span>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function bindArchiveCardEvents(container) {
+  container.querySelectorAll('.archive-card[data-arch-id]').forEach(card => {
+    card.addEventListener('click', () => {
+      currentArchiveId = card.dataset.archId;
+      renderedFloorLimit = 60;
+      $('view-library').setAttribute('data-mobile-detail', 'true');
+      renderArchiveList();
+      renderReader();
+      $('reader-scroll-container').scrollTop = 0;
+    });
+  });
+
+  container.querySelectorAll('[data-arch-edit]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const arch = state.archives.find(a => a.id === btn.dataset.archEdit);
+      if (arch) openArchiveSettingsModal(arch);
+    });
+  });
+}
+
+function renderFolderChips() {
+  // Compatibility shim; 3-level sidebar is rendered by renderArchiveList()
+}
+
+function highlightPlainSnippet(rawText, query) {
+  const clean = String(rawText || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const q = String(query || '').trim();
+  if (!q) return escapeHtml(clean.slice(0, 80));
+  const idx = clean.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return escapeHtml(clean.slice(0, 80));
+
+  const start = Math.max(0, idx - 22);
+  const end = Math.min(clean.length, idx + q.length + 34);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  const before = escapeHtml(clean.slice(start, idx));
+  const hit = escapeHtml(clean.slice(idx, idx + q.length));
+  const after = escapeHtml(clean.slice(idx + q.length, end));
+  return `${prefix}${before}<mark class="search-hit-mark">${hit}</mark>${after}${suffix}`;
+}
+
+function renderArchiveList() {
+  const container = $('archive-list-container');
+  const charNavBar = $('char-nav-bar');
+  const q = searchQuery.trim().toLowerCase();
+
+  // 1. Global Search Mode across Characters, Groups, Titles & Content (with hit snippets & jump-to-floor)
+  if (q) {
+    charNavBar.style.display = 'none';
+    const rawQuery = searchQuery.trim();
+    const results = [];
+
+    for (const a of state.archives) {
+      const charObj = getCharacterById(a.characterId);
+      const groupName = getCharacterGroupName(charObj, a.groupId);
+      const titleHit = (a.title || '').toLowerCase().includes(q);
+      const charHit = (charObj?.name || a.charName || '').toLowerCase().includes(q);
+      const groupHit = groupName.toLowerCase().includes(q);
+
+      const floorHits = [];
+      (a.messages || []).forEach((m, idx) => {
+        if ((m.mes || '').toLowerCase().includes(q)) {
+          floorHits.push({ floorIdx: idx, mes: m.mes });
+        }
+      });
+
+      if (titleHit || charHit || groupHit || floorHits.length > 0) {
+        results.push({ archive: a, charObj, groupName, floorHits });
+      }
+    }
+
+    if (results.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>没有匹配的归档或正文内容</p></div>`;
+      return;
+    }
+
+    container.innerHTML = results.map(({ archive: a, charObj, groupName, floorHits }) => {
+      const selectedClass = a.id === currentArchiveId ? 'selected' : '';
+      const firstHit = floorHits[0] || null;
+      const snippetHtml = firstHit
+        ? `<div class="search-hit-snippet"><span style="color:var(--accent); font-family:var(--font-mono);">#${firstHit.floorIdx + 1}</span> ${highlightPlainSnippet(firstHit.mes, rawQuery)}${floorHits.length > 1 ? ` <span style="color:var(--text-muted);">(共命中 ${floorHits.length} 楼)</span>` : ''}</div>`
+        : '';
+
+      return `
+        <article class="archive-card ${selectedClass}" data-search-arch-id="${escapeHtml(a.id)}" data-hit-floor="${firstHit ? firstHit.floorIdx : -1}">
+          <div class="archive-card-body">
+            <h3 class="archive-card-title" style="margin:0;">${highlightPlainSnippet(a.title, rawQuery)}</h3>
+            <div class="archive-card-meta" style="margin-top:4px;">
+              <span class="meta-tag">${escapeHtml(charObj?.name || a.charName || '未命名')} / ${escapeHtml(groupName)}</span>
+              <span>${(a.messages || []).length} 楼</span>
+            </div>
+            ${snippetHtml}
+          </div>
+        </article>
+      `;
+    }).join('');
+
+    container.querySelectorAll('[data-search-arch-id]').forEach(card => {
+      card.addEventListener('click', () => {
+        const archId = card.dataset.searchArchId;
+        const hitFloorIdx = Number(card.dataset.hitFloor);
+        currentArchiveId = archId;
+        $('view-library').setAttribute('data-mobile-detail', 'true');
+
+        if (hitFloorIdx >= 0) {
+          // Open in-page search with same query & jump straight to the matched floor!
+          inPageSearchOpen = true;
+          inPageSearchQuery = rawQuery;
+          $('inpage-search-bar').style.display = 'flex';
+          $('inpage-search-input').value = rawQuery;
+          renderedFloorLimit = Math.max(renderedFloorLimit, hitFloorIdx + 25);
+          renderArchiveList();
+          renderReader();
+          jumpToFloor(hitFloorIdx + 1, { instant: true });
+        } else {
+          renderedFloorLimit = 60;
+          renderArchiveList();
+          renderReader();
+          $('reader-scroll-container').scrollTop = 0;
+        }
+      });
+    });
+    return;
+  }
+
+  // Ensure selectedCharacterId still exists
+  if (selectedCharacterId && !getCharacterById(selectedCharacterId)) {
+    selectedCharacterId = null;
+  }
+
+  // 2. Level 1: Character List View
+  if (!selectedCharacterId) {
+    charNavBar.style.display = 'none';
+    if (!state.characters || state.characters.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>暂无角色归档，请点击右上角「+ 新建」或「导入」</p></div>`;
+      return;
+    }
+
+    container.innerHTML = state.characters.map(c => {
+      const charArchives = state.archives.filter(a => a.characterId === c.id);
+      const customGroups = (c.groups || []).filter(g => !g.isDefault);
+      const localRxCount = getCharacterLocalRules(c.id).length;
+      const initial = (c.name || '角').trim().charAt(0);
+
+      return `
+        <article class="archive-card" data-char-id="${escapeHtml(c.id)}">
+          <div class="avatar-circle">
+            ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
+          </div>
+          <div class="archive-card-body">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+              <h3 class="archive-card-title" style="margin:0;">${escapeHtml(c.name)}</h3>
+              <span style="font-size:12px; color:var(--text-muted);">›</span>
+            </div>
+            <div class="archive-card-meta" style="margin-top:6px;">
+              <span class="meta-tag">${charArchives.length} 篇记录</span>
+              ${customGroups.length > 0 ? `<span>${customGroups.length} 个分组</span>` : ''}
+              ${localRxCount > 0 ? `<button type="button" class="icon-btn" data-jump-char-rx="${escapeHtml(c.id)}" style="padding:1px 6px; font-size:11px; color:var(--accent);" title="查看该角色的局部正则">局部正则 ${localRxCount}</button>` : ''}
+            </div>
+          </div>
+        </article>
+      `;
+    }).join('');
+
+    container.querySelectorAll('[data-char-id]').forEach(card => {
+      card.addEventListener('click', () => openCharacterGroupsView(card.dataset.charId));
+    });
+
+    container.querySelectorAll('[data-jump-char-rx]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        regexBindTab = 'character';
+        regexSelectedCharId = btn.dataset.jumpCharRx;
+        switchMainView('view-regex');
+      });
+    });
+    return;
+  }
+
+  // 3. Level 2: Inside Character -> Default Group (directly expanded) + Custom Collapsible Groups
+  const charObj = getCharacterById(selectedCharacterId);
+  charNavBar.style.display = 'flex';
+  $('char-nav-title').textContent = charObj.name;
+
+  const charArchives = state.archives.filter(a => a.characterId === charObj.id);
+  const orderedGroups = [...(charObj.groups || [])].sort((a, b) => {
+    if (a.isDefault) return -1;
+    if (b.isDefault) return 1;
+    return (a.order ?? 0) - (b.order ?? 0);
+  });
+
+  container.innerHTML = orderedGroups.map(g => {
+    const groupArchives = charArchives.filter(a => a.groupId === g.id);
+    const isCollapsed = !g.isDefault && collapsedArchiveGroupIds.has(g.id);
+    const caret = isCollapsed ? '▸' : '▾';
+
+    return `
+      <div class="group-section ${g.isDefault ? 'default-group' : 'custom-group'} ${isCollapsed ? 'collapsed' : ''}" data-grp-id="${escapeHtml(g.id)}">
+        <div class="group-section-head" data-toggle-grp="${escapeHtml(g.id)}" data-is-default="${g.isDefault ? '1' : '0'}">
+          <div class="group-section-title">
+            <span>${caret}</span>
+            <span>${escapeHtml(g.name)}</span>
+            <span style="color:var(--text-muted); font-weight:400;">(${groupArchives.length})</span>
+          </div>
+          ${!g.isDefault ? `
+            <div style="display:flex; gap:2px;">
+              <button type="button" class="icon-btn" data-rename-grp="${escapeHtml(g.id)}" title="重命名分组">改名</button>
+              <button type="button" class="icon-btn" data-del-grp="${escapeHtml(g.id)}" title="删除分组（记录自动移回默认分组）" style="color:var(--danger);">删</button>
+            </div>
+          ` : `<span style="font-size:11px; color:var(--accent);">默认展开</span>`}
+        </div>
+        <div class="group-section-body">
+          ${groupArchives.length > 0
+            ? groupArchives.map(a => renderArchiveCardHtml(a)).join('')
+            : `<div class="group-empty-hint">该分组暂无记录</div>`
+          }
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('[data-toggle-grp]').forEach(head => {
+    head.addEventListener('click', () => {
+      if (head.dataset.isDefault === '1') return;
+      const gid = head.dataset.toggleGrp;
+      if (collapsedArchiveGroupIds.has(gid)) {
+        collapsedArchiveGroupIds.delete(gid);
+      } else {
+        collapsedArchiveGroupIds.add(gid);
+      }
+      renderArchiveList();
+    });
+  });
+
+  container.querySelectorAll('[data-rename-grp]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const g = charObj.groups.find(x => x.id === btn.dataset.renameGrp);
+      if (g) openRenameCharGroupModal(charObj, g);
+    });
+  });
+
+  container.querySelectorAll('[data-del-grp]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const g = charObj.groups.find(x => x.id === btn.dataset.delGrp);
+      if (!g) return;
+      deleteCharacterGroup(state, charObj.id, g.id);
+      await saveVaultState(state);
+      renderArchiveList();
+      showToast(`已删除分组「${g.name}」，其下记录已移回默认分组`);
+    });
+  });
+
+  bindArchiveCardEvents(container);
+}
+
+/* -------------------- Reader & Shadow DOM Floor Stream -------------------- */
+function populateReaderCssDropdown(activeThemeId) {
+  const sel = $('reader-css-select');
+  sel.innerHTML = state.cssThemes.map(t => (
+    `<option value="${escapeHtml(t.id)}" ${t.id === activeThemeId ? 'selected' : ''}>${escapeHtml(t.name)}</option>`
+  )).join('');
+}
+
+function renderReader() {
+  const archive = getCurrentArchive();
+  const stream = $('reader-stream');
+  const surfaceBtn = $('btn-toggle-surface');
+  const viewModeBtn = $('btn-toggle-viewmode');
+
+  surfaceBtn.classList.toggle('on', state.settings.surfaceEnabled);
+  surfaceBtn.textContent = `表面: ${state.settings.surfaceEnabled ? '开' : '关'}`;
+  viewModeBtn.textContent = `视图: ${state.settings.viewMode === 'novel' ? '小说' : '楼层'}`;
+  stream.classList.toggle('novel-mode', state.settings.viewMode === 'novel');
+  syncOpsDrawerUi();
+
+  if (!archive) {
+    $('reader-doc-title').textContent = '尚未选择记录';
+    $('reader-doc-subtitle').textContent = '从左侧选择角色与记录，或导入酒馆聊天文件';
+    $('reader-pipeline-badges').innerHTML = '';
+    stream.innerHTML = `
+      <div class="empty-state">
+        <h3>选择或导入一篇酒馆聊天记录</h3>
+        <p>支持角色 > 分组 > 记录三级管理、全局与角色局部正则分组，以及 Shadow DOM 隔离 CSS 美化。</p>
+      </div>
+    `;
+    syncFloorJumperUi(0);
+    return;
+  }
+
+  const msgs = archive.messages || [];
+  const totalChars = msgs.reduce((acc, m) => acc + (m.mes ? m.mes.length : 0), 0);
+  const charObj = getCharacterById(archive.characterId);
+  const groupName = getCharacterGroupName(charObj, archive.groupId);
+  $('reader-doc-title').textContent = archive.title;
+  $('reader-doc-subtitle').textContent = `${charObj?.name || archive.charName || '角色'} / ${groupName} · {{user}}: ${archive.userName || 'User'} · ${msgs.length} 楼 / ${totalChars.toLocaleString()} 字`;
+
+  const allRules = getEffectiveRulesForArchive(archive);
+  const charLocalRules = getCharacterLocalRules(archive.characterId);
+  const activeSurfaceCount = allRules.filter(r => r.enabled && r.mode === 'surface').length;
+  const activeDirectCount = allRules.filter(r => r.enabled && r.mode === 'direct').length;
+
+  $('reader-pipeline-badges').innerHTML = `
+    <span class="badge ${state.settings.surfaceEnabled ? 'badge-surface' : ''}">
+      表面处理: ${state.settings.surfaceEnabled ? `生效中 (${activeSurfaceCount} 条)` : '已暂停（显示原稿）'}
+    </span>
+    <span class="badge badge-direct">直接处理: ${activeDirectCount} 条</span>
+    <span class="badge">角色局部正则: ${charLocalRules.filter(r => r.enabled).length}/${charLocalRules.length} 条</span>
+  `;
+
+  const { themeId, globalCss, archiveCss } = getCssForArchive(archive);
+  populateReaderCssDropdown(themeId);
+
+  if (msgs.length === 0) {
+    stream.innerHTML = `<div class="empty-state"><h3>这篇归档还没有楼层</h3><p>点击右上角「+ 楼层」添加正文内容。</p></div>`;
+    inPageMatchMarks = [];
+    inPageActiveIdx = -1;
+    updateInPageCountUi();
+    syncFloorJumperUi(0);
+    return;
+  }
+
+  const activeHighlight = inPageSearchOpen ? inPageSearchQuery.trim() : '';
+  if (activeHighlight && renderedFloorLimit < msgs.length) {
+    renderedFloorLimit = msgs.length;
+  }
+
+  const visibleFloors = msgs.slice(0, renderedFloorLimit);
+  stream.innerHTML = '';
+  inPageMatchMarks = [];
+
+  const macroCtx = {
+    userName: archive.userName || 'User',
+    charName: archive.charName || 'Character',
+  };
+
+  visibleFloors.forEach((floor, idx) => {
+    const card = document.createElement('div');
+    card.className = `floor-card ${floor.is_user ? 'is-user' : 'is-ai'}`;
+    card.dataset.floorIdx = String(idx);
+
+    const swipes = Array.isArray(floor.swipes) && floor.swipes.length > 0 ? floor.swipes : [floor.mes || ''];
+    const swipeIdx = Math.min(Math.max(0, floor.swipe_id || 0), swipes.length - 1);
+    const rawFloorText = swipes[swipeIdx] ?? floor.mes ?? '';
+
+    const swipeHtml = swipes.length > 1
+      ? `<span class="swipe-nav">
+           <button type="button" class="icon-btn" data-act="prev-swipe" title="上一分支">‹</button>
+           <span>${swipeIdx + 1}/${swipes.length}</span>
+           <button type="button" class="icon-btn" data-act="next-swipe" title="下一分支">›</button>
+         </span>`
+      : '';
+
+    card.innerHTML = `
+      <div class="floor-header">
+        <div class="floor-author">
+          <span class="floor-num">#${idx + 1}</span>
+          <span>${escapeHtml(floor.name || (floor.is_user ? macroCtx.userName : macroCtx.charName))}</span>
+          ${floor.send_date ? `<span style="color:var(--text-muted); font-weight:400; font-size:11px;">${escapeHtml(floor.send_date)}</span>` : ''}
+        </div>
+        <div class="floor-controls">
+          ${swipeHtml}
+          <button type="button" class="icon-btn" data-act="view-raw" title="查看/编辑本楼原始文本">原文/编辑</button>
+          <button type="button" class="icon-btn" data-act="del-floor" title="删除本楼">删除</button>
+        </div>
+      </div>
+      <div class="floor-shadow-host"></div>
+    `;
+
+    // Process through surface regex pipeline if enabled
+    const textForRender = state.settings.surfaceEnabled
+      ? applyRegexPipeline(rawFloorText, allRules, {
+          mode: 'surface',
+          isUser: Boolean(floor.is_user),
+          macroCtx,
+        })
+      : rawFloorText;
+
+    const { html, extractedStyles } = renderFloorMarkup(textForRender, macroCtx);
+    const hostEl = card.querySelector('.floor-shadow-host');
+    const marks = mountShadowFloor(hostEl, {
+      html,
+      extractedStyles,
+      globalCss,
+      archiveCss,
+      highlightQuery: activeHighlight,
+    });
+    if (Array.isArray(marks) && marks.length > 0) {
+      inPageMatchMarks.push(...marks);
+    }
+
+    // Wire floor controls
+    card.querySelectorAll('[data-act]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        if (act === 'prev-swipe' || act === 'next-swipe') {
+          const delta = act === 'prev-swipe' ? -1 : 1;
+          const nextIdx = (swipeIdx + delta + swipes.length) % swipes.length;
+          floor.swipe_id = nextIdx;
+          floor.mes = swipes[nextIdx];
+          archive.updatedAt = Date.now();
+          await saveVaultState(state);
+          renderReader();
+        } else if (act === 'view-raw') {
+          openEditFloorModal(archive, floor, idx);
+        } else if (act === 'del-floor') {
+          archive.messages.splice(idx, 1);
+          archive.updatedAt = Date.now();
+          await saveVaultState(state);
+          renderArchiveList();
+          renderReader();
+          showToast(`已删除第 #${idx + 1} 楼`);
+        }
+      });
+    });
+
+    stream.appendChild(card);
+  });
+
+  if (msgs.length > renderedFloorLimit) {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'btn';
+    moreBtn.style.margin = '12px auto';
+    moreBtn.textContent = `继续加载剩余楼层（当前已显示 ${renderedFloorLimit} / ${msgs.length} 楼）`;
+    moreBtn.addEventListener('click', () => {
+      renderedFloorLimit += 80;
+      renderReader();
+    });
+    stream.appendChild(moreBtn);
+  }
+
+  if (activeHighlight) {
+    if (inPageMatchMarks.length > 0) {
+      inPageActiveIdx = Math.min(Math.max(0, inPageActiveIdx), inPageMatchMarks.length - 1);
+      activateInPageMatch(inPageActiveIdx, { scroll: false });
+    } else {
+      inPageActiveIdx = -1;
+      updateInPageCountUi();
+    }
+  } else {
+    inPageActiveIdx = -1;
+    updateInPageCountUi();
+  }
+
+  syncFloorJumperUi(msgs.length);
+}
+
+/* -------------------- Feature 1: Reader Quick Active Regex Panel -------------------- */
+function openQuickActiveRegexModal(editingRuleId = null) {
+  const archive = getCurrentArchive();
+  if (!archive) {
+    showToast('请先打开一篇记录');
+    return;
+  }
+
+  const charObj = getCharacterById(archive.characterId);
+  const effectiveRules = getEffectiveRulesForArchive(archive);
+  const scopeLabel = { all: '全部楼层', ai: '仅 AI', user: '仅用户' };
+
+  const cardsHtml = effectiveRules.length === 0
+    ? `<div class="empty-state" style="padding:20px;"><p>当前记录暂无任何全局或角色局部正则。</p></div>`
+    : effectiveRules.map(r => {
+        const isChar = r.bindType === 'character';
+        const isSurface = r.mode !== 'direct';
+        const isEditing = editingRuleId === r.id;
+
+        const editFormHtml = isEditing ? `
+          <div class="quick-rx-edit-box">
+            <div class="grid-2">
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label">规则名称</label>
+                <input type="text" id="qrx-name" class="input-field" value="${escapeHtml(r.name)}" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label class="form-label">处理方式 / 作用对象</label>
+                <div style="display:flex; gap:6px;">
+                  <select id="qrx-mode" class="select-field">
+                    <option value="surface" ${isSurface ? 'selected' : ''}>表面处理</option>
+                    <option value="direct" ${!isSurface ? 'selected' : ''}>直接处理</option>
+                  </select>
+                  <select id="qrx-scope" class="select-field">
+                    <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI</option>
+                    <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户</option>
+                    <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="form-label">查找正则</label>
+              <input type="text" id="qrx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="form-label">替换为</label>
+              <textarea id="qrx-replace" class="textarea-field code-editor" rows="3">${escapeHtml(r.replaceString)}</textarea>
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:6px;">
+              <button type="button" class="btn btn-sm" id="qrx-cancel-edit">取消</button>
+              <button type="button" class="btn btn-sm btn-primary" id="qrx-save-edit" data-save-id="${escapeHtml(r.id)}">保存并刷新阅读</button>
+            </div>
+          </div>
+        ` : '';
+
+        return `
+          <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
+            <div class="quick-rx-top">
+              <div style="min-width:0; flex:1;">
+                <div class="rule-title-row" style="margin-bottom:3px;">
+                  <span class="rule-name">${escapeHtml(r.name)}</span>
+                  <span class="badge" style="${isChar ? 'color:var(--accent); border-color:hsla(28,70%,56%,0.4);' : ''}">
+                    ${isChar ? `角色局部 · ${escapeHtml(charObj?.name || '')}` : '全局正则'}
+                  </span>
+                  <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
+                  <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
+                </div>
+                <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+              </div>
+              <div style="display:flex; gap:5px; flex-shrink:0;">
+                <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
+                <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
+              </div>
+            </div>
+            ${editFormHtml}
+          </div>
+        `;
+      }).join('');
+
+  openModal({
+    title: `当前记录生效正则（共 ${effectiveRules.length} 条）`,
+    bodyHtml: `
+      <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
+        修改开关或编辑保存后将<strong>立即刷新当前阅读页面</strong>渲染效果。
+      </p>
+      <div>${cardsHtml}</div>
+    `,
+    footerButtons: [
+      {
+        label: '前往完整正则工坊',
+        onClick: () => {
+          closeModal();
+          switchMainView('view-regex');
+        },
+      },
+      { label: '完成', className: 'btn-primary', onClick: closeModal },
+    ],
+  });
+
+  const body = $('modal-body');
+  body.querySelectorAll('[data-qrx-toggle]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const rule = state.regexRules.find(x => x.id === btn.dataset.qrxToggle);
+      if (!rule) return;
+      rule.enabled = !rule.enabled;
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(editingRuleId);
+    });
+  });
+
+  body.querySelectorAll('[data-qrx-edit]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const rid = btn.dataset.qrxEdit;
+      openQuickActiveRegexModal(editingRuleId === rid ? null : rid);
+    });
+  });
+
+  const cancelBtn = $('qrx-cancel-edit');
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => openQuickActiveRegexModal(null));
+  }
+
+  const saveBtn = $('qrx-save-edit');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async () => {
+      const rule = state.regexRules.find(x => x.id === saveBtn.dataset.saveId);
+      if (!rule) return;
+      const findVal = $('qrx-find').value.trim();
+      if (!findVal) {
+        showToast('查找正则不能为空');
+        return;
+      }
+      rule.name = $('qrx-name').value.trim() || rule.name;
+      rule.mode = $('qrx-mode').value;
+      rule.scope = $('qrx-scope').value;
+      rule.findRegex = findVal;
+      rule.replaceString = $('qrx-replace').value;
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(null);
+      showToast('正则已保存并实时刷新阅读渲染');
+    });
+  }
+}
+
+/* -------------------- Feature 2: Collapsible Floor Jumper Widget -------------------- */
+function syncFloorJumperUi(totalFloors) {
+  const widget = $('floor-jumper-widget');
+  if (!widget) return;
+  if (!totalFloors || totalFloors <= 1) {
+    widget.style.display = 'none';
+    return;
+  }
+  widget.style.display = 'flex';
+  widget.classList.toggle('expanded', jumperExpanded);
+
+  currentVisibleFloor = Math.min(Math.max(1, currentVisibleFloor), totalFloors);
+  const slider = $('floor-jumper-slider');
+  slider.min = '1';
+  slider.max = String(totalFloors);
+  slider.value = String(currentVisibleFloor);
+
+  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${totalFloors}`;
+  $('floor-jumper-fab-label').textContent = `#${currentVisibleFloor}/${totalFloors}`;
+}
+
+function jumpToFloor(targetOneBased, { instant = false } = {}) {
+  const archive = getCurrentArchive();
+  if (!archive || !archive.messages || archive.messages.length === 0) return;
+
+  const total = archive.messages.length;
+  const clamped = Math.min(Math.max(1, Math.round(targetOneBased)), total);
+  currentVisibleFloor = clamped;
+
+  // Auto-expand lazy renderedFloorLimit if jumping past loaded chunk
+  if (clamped > renderedFloorLimit) {
+    renderedFloorLimit = Math.min(total, clamped + 25);
+    renderReader();
+  }
+
+  const targetEl = $('reader-stream').querySelector(`[data-floor-idx="${clamped - 1}"]`);
+  if (targetEl) {
+    targetEl.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
+  }
+  syncFloorJumperUi(total);
+}
+
+function detectVisibleFloorOnScroll() {
+  const archive = getCurrentArchive();
+  if (!archive || !archive.messages || archive.messages.length <= 1) return;
+  const scrollBox = $('reader-scroll-container');
+  const boxTop = scrollBox.getBoundingClientRect().top + 24;
+  const cards = $('reader-stream').querySelectorAll('.floor-card[data-floor-idx]');
+  let bestFloor = 1;
+  for (const card of cards) {
+    const rect = card.getBoundingClientRect();
+    if (rect.top <= boxTop) {
+      bestFloor = Number(card.dataset.floorIdx) + 1;
+    } else {
+      break;
+    }
+  }
+  if (bestFloor !== currentVisibleFloor) {
+    currentVisibleFloor = bestFloor;
+    syncFloorJumperUi(archive.messages.length);
+  }
+}
+
+/* -------------------- Feature 3: In-Page Text Search & Highlight -------------------- */
+function updateInPageCountUi() {
+  const el = $('inpage-search-count');
+  if (!el) return;
+  const total = inPageMatchMarks.length;
+  const current = total > 0 && inPageActiveIdx >= 0 ? inPageActiveIdx + 1 : 0;
+  el.textContent = `${current}/${total}`;
+}
+
+function activateInPageMatch(index, { scroll = true } = {}) {
+  const total = inPageMatchMarks.length;
+  if (total === 0) {
+    inPageActiveIdx = -1;
+    updateInPageCountUi();
+    return;
+  }
+  inPageMatchMarks.forEach(m => m.classList.remove('active'));
+  inPageActiveIdx = ((index % total) + total) % total;
+  const activeMark = inPageMatchMarks[inPageActiveIdx];
+  if (activeMark) {
+    activeMark.classList.add('active');
+    // Auto-open folded <details> (e.g. CoT) if the match lives inside one
+    let parent = activeMark.parentElement;
+    while (parent) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+      parent = parent.parentElement;
+    }
+    if (scroll) {
+      activeMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+  updateInPageCountUi();
+}
+
+function openInPageSearch() {
+  inPageSearchOpen = true;
+  $('inpage-search-bar').style.display = 'flex';
+  const input = $('inpage-search-input');
+  input.value = inPageSearchQuery;
+  input.focus();
+  input.select();
+  if (inPageSearchQuery.trim()) {
+    renderReader();
+    if (inPageMatchMarks.length > 0) activateInPageMatch(0, { scroll: true });
+  }
+}
+
+function closeInPageSearch() {
+  inPageSearchOpen = false;
+  inPageSearchQuery = '';
+  inPageMatchMarks = [];
+  inPageActiveIdx = -1;
+  $('inpage-search-bar').style.display = 'none';
+  $('inpage-search-input').value = '';
+  updateInPageCountUi();
+  renderReader();
+}
+
+/* -------------------- Direct Regex Permanent Execution -------------------- */
+function runDirectRegexOnArchive(archive, { silent = false } = {}) {
+  const allRules = getEffectiveRulesForArchive(archive);
+  const directRules = allRules.filter(r => r.enabled && r.mode === 'direct');
+  if (directRules.length === 0) {
+    if (!silent) showToast('当前没有已启用的【直接处理】正则规则，请先在正则页启用或创建');
+    return 0;
+  }
+
+  const macroCtx = {
+    userName: archive.userName || 'User',
+    charName: archive.charName || 'Character',
+  };
+
+  let changedFloors = 0;
+  for (const floor of archive.messages || []) {
+    let floorModified = false;
+    if (Array.isArray(floor.swipes) && floor.swipes.length > 0) {
+      floor.swipes = floor.swipes.map(sw => {
+        const after = applyRegexPipeline(sw, directRules, {
+          mode: 'direct',
+          isUser: Boolean(floor.is_user),
+          macroCtx,
+        });
+        if (after !== sw) floorModified = true;
+        return after;
+      });
+      const idx = Math.min(Math.max(0, floor.swipe_id || 0), floor.swipes.length - 1);
+      floor.mes = floor.swipes[idx];
+    } else {
+      const after = applyRegexPipeline(floor.mes || '', directRules, {
+        mode: 'direct',
+        isUser: Boolean(floor.is_user),
+        macroCtx,
+      });
+      if (after !== floor.mes) {
+        floor.mes = after;
+        floor.swipes = [after];
+        floorModified = true;
+      }
+    }
+    if (floorModified) changedFloors++;
+  }
+
+  if (changedFloors > 0) {
+    archive.updatedAt = Date.now();
+  }
+  return changedFloors;
+}
+
+/* -------------------- Modals: Edit Floor, New Archive, Doc Settings -------------------- */
+function openEditFloorModal(archive, floor, idx) {
+  const swipes = Array.isArray(floor.swipes) && floor.swipes.length > 0 ? floor.swipes : [floor.mes || ''];
+  const swipeIdx = Math.min(Math.max(0, floor.swipe_id || 0), swipes.length - 1);
+
+  openModal({
+    title: `编辑第 #${idx + 1} 楼原始文本 (Raw Text)`,
+    bodyHtml: `
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">发言人名称</label>
+          <input type="text" id="m-floor-speaker" class="input-field" value="${escapeHtml(floor.name || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">身份类型（影响正则作用范围）</label>
+          <select id="m-floor-role" class="select-field">
+            <option value="ai" ${!floor.is_user ? 'selected' : ''}>AI / 角色回复</option>
+            <option value="user" ${floor.is_user ? 'selected' : ''}>用户消息 ({{user}})</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">底层储存原文（不受表面正则破坏）</label>
+        <textarea id="m-floor-raw" class="textarea-field code-editor" rows="12">${escapeHtml(swipes[swipeIdx] || '')}</textarea>
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存修改',
+        className: 'btn-primary',
+        onClick: async () => {
+          const newText = $('m-floor-raw').value;
+          floor.name = $('m-floor-speaker').value.trim() || floor.name;
+          floor.is_user = $('m-floor-role').value === 'user';
+          swipes[swipeIdx] = newText;
+          floor.swipes = swipes;
+          floor.mes = newText;
+          archive.updatedAt = Date.now();
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          renderReader();
+          showToast('已保存楼层原文');
+        },
+      },
+    ],
+  });
+}
+
+function openNewCharGroupModal(character) {
+  if (!character) return;
+  openModal({
+    title: `在「${character.name}」下新建分组`,
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">分组名称</label>
+        <input type="text" id="m-grp-name" class="input-field" placeholder="例如：主线剧情、番外支线、高光切片" />
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '创建分组',
+        className: 'btn-primary',
+        onClick: async () => {
+          const name = $('m-grp-name').value.trim();
+          if (!name || name === DEFAULT_GROUP_NAME) {
+            showToast('请输入有效的自定义分组名称');
+            return;
+          }
+          const created = createCharacterGroup(character, name);
+          if (created) collapsedArchiveGroupIds.delete(created.id);
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          showToast(`已创建分组「${name}」`);
+        },
+      },
+    ],
+  });
+}
+
+function openRenameCharGroupModal(character, group) {
+  openModal({
+    title: '重命名分组',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">新分组名称</label>
+        <input type="text" id="m-grp-rename" class="input-field" value="${escapeHtml(group.name)}" />
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存名称',
+        className: 'btn-primary',
+        onClick: async () => {
+          const name = $('m-grp-rename').value.trim();
+          if (!name || name === DEFAULT_GROUP_NAME) {
+            showToast('分组名称无效');
+            return;
+          }
+          renameCharacterGroup(character, group.id, name);
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          renderReader();
+          showToast('分组已重命名');
+        },
+      },
+    ],
+  });
+}
+
+function openNewArchiveModal() {
+  const activeChar = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;
+  const charDatalist = (state.characters || [])
+    .map(c => `<option value="${escapeHtml(c.name)}"></option>`)
+    .join('');
+
+  openModal({
+    title: '新建归档记录',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">记录标题</label>
+        <input type="text" id="m-new-title" class="input-field" placeholder="例如：第三章支线存档" />
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">归属角色（自动匹配已有角色或新建）</label>
+          <input type="text" id="m-new-char" class="input-field" list="m-char-datalist" value="${escapeHtml(activeChar?.name || '')}" placeholder="输入或选择角色名" />
+          <datalist id="m-char-datalist">${charDatalist}</datalist>
+        </div>
+        <div class="form-group">
+          <label class="form-label">归属分组（留空自动进入默认分组）</label>
+          <input type="text" id="m-new-group" class="input-field" placeholder="默认分组" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">用户人设名 ({{user}})</label>
+        <input type="text" id="m-new-user" class="input-field" value="${escapeHtml(state.settings.fallbackUserName || 'User')}" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">首楼初始文本（可选，也可直接粘贴整段文本）</label>
+        <textarea id="m-new-content" class="textarea-field code-editor" rows="7" placeholder="粘贴文本或留空后续逐楼添加..."></textarea>
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '创建归档',
+        className: 'btn-primary',
+        onClick: async () => {
+          const title = $('m-new-title').value.trim() || '新建归档记录';
+          const charName = $('m-new-char').value.trim() || '未命名角色';
+          const groupName = $('m-new-group').value.trim();
+          const userName = $('m-new-user').value.trim() || 'User';
+          const firstContent = $('m-new-content').value;
+
+          const charObj = ensureCharacter(state, charName);
+          const groupId = ensureCharacterGroup(charObj, groupName);
+
+          const arch = {
+            id: 'arch_' + Date.now(),
+            characterId: charObj.id,
+            groupId,
+            title,
+            charName: charObj.name,
+            userName,
+            cssThemeId: state.settings.defaultCssThemeId,
+            customCss: '',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            messages: firstContent.trim()
+              ? [{
+                  id: 'm_' + Date.now(),
+                  name: charObj.name,
+                  is_user: false,
+                  send_date: new Date().toLocaleString('zh-CN'),
+                  swipe_id: 0,
+                  swipes: [firstContent],
+                  mes: firstContent,
+                }]
+              : [],
+          };
+          state.archives.unshift(arch);
+          selectedCharacterId = charObj.id;
+          collapsedArchiveGroupIds.delete(groupId);
+          currentArchiveId = arch.id;
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          renderReader();
+          $('view-library').setAttribute('data-mobile-detail', 'true');
+          showToast(`已归入「${charObj.name} / ${getCharacterGroupName(charObj, groupId)}」`);
+        },
+      },
+    ],
+  });
+}
+
+function openArchiveSettingsModal(archive) {
+  if (!archive) return;
+  const charOptionsHtml = (state.characters || []).map(c => (
+    `<option value="${escapeHtml(c.id)}" ${c.id === archive.characterId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+  )).join('');
+
+  const buildGroupOptionsHtml = (charId, activeGroupId) => {
+    const ch = getCharacterById(charId);
+    if (!ch) return `<option value="">${DEFAULT_GROUP_NAME}</option>`;
+    return (ch.groups || []).map(g => (
+      `<option value="${escapeHtml(g.id)}" ${g.id === activeGroupId ? 'selected' : ''}>${escapeHtml(g.name)}</option>`
+    )).join('');
+  };
+
+  const localRxCount = getCharacterLocalRules(archive.characterId).length;
+
+  openModal({
+    title: '记录重命名、移动位置与专属设置',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">记录名称</label>
+        <input type="text" id="m-doc-title" class="input-field" value="${escapeHtml(archive.title)}" />
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">所属角色（可手动移动）</label>
+          <select id="m-doc-char-select" class="select-field">${charOptionsHtml}</select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">所属分组（可手动移动）</label>
+          <select id="m-doc-group-select" class="select-field">${buildGroupOptionsHtml(archive.characterId, archive.groupId)}</select>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">角色宏 ({{char}})</label>
+          <input type="text" id="m-doc-char" class="input-field" value="${escapeHtml(archive.charName || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">用户人设宏 ({{user}})</label>
+          <input type="text" id="m-doc-user" class="input-field" value="${escapeHtml(archive.userName || '')}" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">本篇专属附加 CSS（仅作用于当前归档）</label>
+        <textarea id="m-doc-css" class="textarea-field code-editor" rows="5" placeholder="/* 可粘贴该记录独有的 CSS 美化代码 */">${escapeHtml(archive.customCss || '')}</textarea>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-top:6px; border-top:1px solid var(--border-subtle);">
+        <button type="button" class="btn btn-sm" id="m-btn-manage-char-rx">管理该角色局部正则 (${localRxCount} 条)</button>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="m-btn-export-stbox">导出单篇 (.stbox.json)</button>
+          <button type="button" class="btn btn-sm" id="m-btn-export-txt">导出纯文本 (.txt)</button>
+          <button type="button" class="btn btn-sm btn-danger" id="m-btn-delete-doc">删除本篇归档</button>
+        </div>
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存修改',
+        className: 'btn-primary',
+        onClick: async () => {
+          const targetCharId = $('m-doc-char-select').value;
+          const targetGroupId = $('m-doc-group-select').value;
+          archive.title = $('m-doc-title').value.trim() || archive.title;
+          archive.charName = $('m-doc-char').value.trim() || archive.charName;
+          archive.userName = $('m-doc-user').value.trim() || archive.userName;
+          archive.customCss = $('m-doc-css').value;
+
+          moveArchive(state, archive.id, targetCharId, targetGroupId);
+          await saveVaultState(state);
+          closeModal();
+          if (selectedCharacterId && selectedCharacterId !== targetCharId) {
+            selectedCharacterId = targetCharId;
+          }
+          collapsedArchiveGroupIds.delete(archive.groupId);
+          renderArchiveList();
+          renderReader();
+          showToast('已保存记录名称与位置设置');
+        },
+      },
+    ],
+  });
+
+  $('m-doc-char-select').addEventListener('change', (e) => {
+    const newCharId = e.target.value;
+    const ch = getCharacterById(newCharId);
+    $('m-doc-group-select').innerHTML = buildGroupOptionsHtml(newCharId, ch?.defaultGroupId);
+  });
+
+  $('m-btn-manage-char-rx').addEventListener('click', () => {
+    closeModal();
+    regexBindTab = 'character';
+    regexSelectedCharId = archive.characterId;
+    switchMainView('view-regex');
+  });
+
+  $('m-btn-export-stbox').addEventListener('click', () => {
+    const ch = getCharacterById(archive.characterId);
+    const safeName = (archive.title || 'archive').replace(/[\\/:*?"<>|]/g, '_');
+    const pkg = {
+      type: 'st_vault_package',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      title: archive.title,
+      targetCharacter: { name: ch?.name || archive.charName, avatar: ch?.avatar || '' },
+      targetGroup: getCharacterGroupName(ch, archive.groupId),
+      userName: archive.userName,
+      cssThemeId: archive.cssThemeId,
+      customCss: archive.customCss,
+      characterRegex: getCharacterLocalRules(archive.characterId),
+      messages: archive.messages,
+    };
+    downloadTextFile(`${safeName}.stbox.json`, JSON.stringify(pkg, null, 2));
+    showToast('已导出单篇 v2 归档文件');
+  });
+
+  $('m-btn-export-txt').addEventListener('click', () => {
+    const safeName = (archive.title || 'archive').replace(/[\\/:*?"<>|]/g, '_');
+    const txt = (archive.messages || [])
+      .map((m, i) => `【#${i + 1} ${m.name}】\n${m.mes || ''}`)
+      .join('\n\n------------------------\n\n');
+    downloadTextFile(`${safeName}.txt`, txt, 'text/plain;charset=utf-8');
+    showToast('已导出纯文本文件');
+  });
+
+  $('m-btn-delete-doc').addEventListener('click', async () => {
+    state.archives = state.archives.filter(a => a.id !== archive.id);
+    currentArchiveId = state.archives[0]?.id || null;
+    await saveVaultState(state);
+    closeModal();
+    $('view-library').setAttribute('data-mobile-detail', 'false');
+    renderArchiveList();
+    renderReader();
+    showToast('已删除该篇归档');
+  });
+}
+
+/* -------------------- Regex Studio: Global vs Character Local + Regex Groups -------------------- */
+function getScopedRegexGroups(bindType, characterId) {
+  return (state.regexGroups || [])
+    .filter(g => g.bindType === bindType && (bindType === 'global' || g.characterId === characterId))
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+}
+
+function getActiveRegexContext() {
+  if (regexBindTab === 'character') {
+    if (!regexSelectedCharId || !getCharacterById(regexSelectedCharId)) {
+      regexSelectedCharId = state.characters[0]?.id || null;
+    }
+    return { bindType: 'character', characterId: regexSelectedCharId };
+  }
+  return { bindType: 'global', characterId: null };
+}
+
+function syncRegexScopeControls() {
+  $('regex-scope-tabs').querySelectorAll('.chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.bind === regexBindTab);
+  });
+
+  const pickerWrap = $('regex-char-picker-wrap');
+  const sel = $('regex-char-select');
+  if (regexBindTab === 'character') {
+    pickerWrap.style.display = 'flex';
+    const ctx = getActiveRegexContext();
+    if (!state.characters || state.characters.length === 0) {
+      sel.innerHTML = `<option value="">（尚无角色）</option>`;
+    } else {
+      sel.innerHTML = state.characters.map(c => {
+        const cnt = getCharacterLocalRules(c.id).length;
+        return `<option value="${escapeHtml(c.id)}" ${c.id === ctx.characterId ? 'selected' : ''}>${escapeHtml(c.name)} (${cnt} 条局部正则)</option>`;
+      }).join('');
+    }
+  } else {
+    pickerWrap.style.display = 'none';
+  }
+}
+
+function renderRuleItemHtml(r, scopeLabel) {
+  const isSurface = r.mode !== 'direct';
+  return `
+    <div class="rule-item ${r.enabled ? '' : 'disabled'}" data-rule-id="${escapeHtml(r.id)}">
+      <div class="rule-info">
+        <div class="rule-title-row">
+          <span class="rule-name">${escapeHtml(r.name)}</span>
+          <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">
+            ${isSurface ? '表面处理' : '直接处理'}
+          </span>
+          <span class="badge">${scopeLabel[r.scope] || '全部楼层'}</span>
+          ${r.source === 'imported' ? `<span class="badge" style="color:var(--accent);">导入</span>` : ''}
+        </div>
+        <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+      </div>
+      <div class="rule-actions">
+        <button type="button" class="btn btn-sm" data-ract="toggle-mode" title="在表面处理与直接处理之间切换">
+          切为${isSurface ? '直接' : '表面'}
+        </button>
+        <button type="button" class="btn btn-sm" data-ract="up" title="上移优先级">↑</button>
+        <button type="button" class="btn btn-sm" data-ract="down" title="下移优先级">↓</button>
+        <button type="button" class="btn btn-sm" data-ract="edit">编辑/分组</button>
+        <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-ract="toggle-enable">
+          ${r.enabled ? '已启用' : '已停用'}
+        </button>
+        <button type="button" class="btn btn-sm btn-danger" data-ract="delete">删</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderRegexList() {
+  syncRegexScopeControls();
+  const listEl = $('regex-rule-list');
+  const { bindType, characterId } = getActiveRegexContext();
+
+  if (bindType === 'character' && !characterId) {
+    listEl.innerHTML = `<div class="empty-state" style="padding:24px;"><p>当前还没有角色记录。导入或新建角色归档后，即可在这里管理该角色的局部正则。</p></div>`;
+    return;
+  }
+
+  const scopedRules = state.regexRules.filter(r => {
+    const matchBind = bindType === 'character'
+      ? (r.bindType === 'character' && r.characterId === characterId)
+      : (r.bindType !== 'character');
+    if (!matchBind) return false;
+    if (regexTabFilter === 'all') return true;
+    return r.mode === regexTabFilter;
+  });
+
+  const groups = getScopedRegexGroups(bindType, characterId);
+  const scopeLabel = { all: '全部楼层', ai: '仅 AI 回复', user: '仅用户消息' };
+
+  if (scopedRules.length === 0 && groups.length === 0) {
+    const emptyHint = bindType === 'character'
+      ? '该角色下暂无局部正则规则。酒馆随附导入的角色局部正则会出现在这里，也可点击右上角手动新建或导入。'
+      : '当前分类下暂无全局正则规则，可点击右上角新建或直接导入酒馆正则 JSON。';
+    listEl.innerHTML = `<div class="empty-state" style="padding:24px;"><p>${emptyHint}</p></div>`;
+    return;
+  }
+
+  const validGroupIds = new Set(groups.map(g => g.id));
+  const ungroupedRules = scopedRules.filter(r => !r.groupId || !validGroupIds.has(r.groupId));
+
+  let html = '';
+
+  // 1. Custom Regex Groups
+  for (const g of groups) {
+    const gRules = scopedRules.filter(r => r.groupId === g.id);
+    const isCollapsed = collapsedRegexGroupIds.has(g.id);
+    html += `
+      <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" data-rgrp-id="${escapeHtml(g.id)}">
+        <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(g.id)}">
+          <div class="group-section-title">
+            <span>${isCollapsed ? '▸' : '▾'}</span>
+            <span>${escapeHtml(g.name)}</span>
+            <span style="color:var(--text-muted); font-weight:400;">(${gRules.length} 条)</span>
+          </div>
+          <div style="display:flex; gap:4px;">
+            <button type="button" class="icon-btn" data-rename-rgrp="${escapeHtml(g.id)}">改名</button>
+            <button type="button" class="icon-btn" data-del-rgrp="${escapeHtml(g.id)}" style="color:var(--danger);" title="删除分组（规则自动移至未分组）">删组</button>
+          </div>
+        </div>
+        <div class="regex-group-body">
+          ${gRules.length > 0
+            ? gRules.map(r => renderRuleItemHtml(r, scopeLabel)).join('')
+            : `<div class="group-empty-hint">该正则分组暂无规则（点击任意规则的「编辑/分组」可移入）</div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  // 2. Ungrouped ("未分组") Block
+  const ungroupedKey = `__ungrouped_${bindType}_${characterId || 'global'}`;
+  const isUngroupedCollapsed = collapsedRegexGroupIds.has(ungroupedKey);
+  html += `
+    <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''}">
+      <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(ungroupedKey)}">
+        <div class="group-section-title">
+          <span>${isUngroupedCollapsed ? '▸' : '▾'}</span>
+          <span>未分组</span>
+          <span style="color:var(--text-muted); font-weight:400;">(${ungroupedRules.length} 条)</span>
+        </div>
+      </div>
+      <div class="regex-group-body">
+        ${ungroupedRules.length > 0
+          ? ungroupedRules.map(r => renderRuleItemHtml(r, scopeLabel)).join('')
+          : `<div class="group-empty-hint">无未分组规则</div>`
+        }
+      </div>
+    </div>
+  `;
+
+  listEl.innerHTML = html;
+
+  // Bind regex group header toggles & actions
+  listEl.querySelectorAll('[data-toggle-rgrp]').forEach(head => {
+    head.addEventListener('click', () => {
+      const key = head.dataset.toggleRgrp;
+      if (collapsedRegexGroupIds.has(key)) collapsedRegexGroupIds.delete(key);
+      else collapsedRegexGroupIds.add(key);
+      renderRegexList();
+    });
+  });
+
+  listEl.querySelectorAll('[data-rename-rgrp]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const g = state.regexGroups.find(x => x.id === btn.dataset.renameRgrp);
+      if (g) openRenameRegexGroupModal(g);
+    });
+  });
+
+  listEl.querySelectorAll('[data-del-rgrp]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const g = state.regexGroups.find(x => x.id === btn.dataset.delRgrp);
+      if (!g) return;
+      deleteRegexGroup(state, g.id);
+      await saveVaultState(state);
+      renderRegexList();
+      showToast(`已删除正则分组「${g.name}」，规则已移至未分组`);
+    });
+  });
+
+  // Bind individual rule actions
+  listEl.querySelectorAll('.rule-item').forEach(el => {
+    const ruleId = el.dataset.ruleId;
+    el.querySelectorAll('[data-ract]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const act = btn.dataset.ract;
+        const idx = state.regexRules.findIndex(x => x.id === ruleId);
+        if (idx === -1) return;
+        const rule = state.regexRules[idx];
+
+        if (act === 'toggle-enable') {
+          rule.enabled = !rule.enabled;
+        } else if (act === 'toggle-mode') {
+          rule.mode = rule.mode === 'direct' ? 'surface' : 'direct';
+          showToast(`已将「${rule.name}」切换为${rule.mode === 'direct' ? '直接处理' : '表面处理'}`);
+        } else if (act === 'up' || act === 'down') {
+          const peers = state.regexRules
+            .map((item, i) => ({ item, i }))
+            .filter(({ item }) =>
+              item.bindType === rule.bindType &&
+              item.characterId === rule.characterId &&
+              (item.groupId || null) === (rule.groupId || null)
+            );
+          const pos = peers.findIndex(p => p.i === idx);
+          const swapPos = act === 'up' ? pos - 1 : pos + 1;
+          if (swapPos >= 0 && swapPos < peers.length) {
+            const targetIdx = peers[swapPos].i;
+            [state.regexRules[idx], state.regexRules[targetIdx]] = [state.regexRules[targetIdx], state.regexRules[idx]];
+          }
+        } else if (act === 'edit') {
+          openRegexEditModal(rule);
+          return;
+        } else if (act === 'delete') {
+          state.regexRules.splice(idx, 1);
+          showToast(`已删除规则「${rule.name}」`);
+        }
+
+        await saveVaultState(state);
+        renderRegexList();
+        renderArchiveList();
+        renderReader();
+        updateSandboxPreview();
+      });
+    });
+  });
+}
+
+function openNewRegexGroupModal() {
+  const { bindType, characterId } = getActiveRegexContext();
+  if (bindType === 'character' && !characterId) {
+    showToast('请先创建或导入角色归档，再为其建立局部正则分组');
+    return;
+  }
+  const scopeDesc = bindType === 'character'
+    ? `角色「${getCharacterById(characterId)?.name || ''}」局部正则`
+    : '全局正则';
+
+  openModal({
+    title: `新建正则分组（${scopeDesc}）`,
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">正则分组名称</label>
+        <input type="text" id="m-rgrp-name" class="input-field" placeholder="例如：状态栏美化、思维链清洗" />
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '创建分组',
+        className: 'btn-primary',
+        onClick: async () => {
+          const name = $('m-rgrp-name').value.trim();
+          if (!name) {
+            showToast('请输入分组名称');
+            return;
+          }
+          createRegexGroup(state, { name, bindType, characterId });
+          await saveVaultState(state);
+          closeModal();
+          renderRegexList();
+          showToast(`已新建正则分组「${name}」`);
+        },
+      },
+    ],
+  });
+}
+
+function openRenameRegexGroupModal(group) {
+  openModal({
+    title: '重命名正则分组',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">新分组名称</label>
+        <input type="text" id="m-rgrp-rename" class="input-field" value="${escapeHtml(group.name)}" />
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存',
+        className: 'btn-primary',
+        onClick: async () => {
+          const name = $('m-rgrp-rename').value.trim();
+          if (!name) return;
+          renameRegexGroup(state, group.id, name);
+          await saveVaultState(state);
+          closeModal();
+          renderRegexList();
+          showToast('正则分组已重命名');
+        },
+      },
+    ],
+  });
+}
+
+function openRegexEditModal(existingRule = null) {
+  const activeCtx = getActiveRegexContext();
+  const r = existingRule || {
+    id: 'rx_' + Date.now(),
+    name: '',
+    findRegex: '/<tag>([\\s\\S]*?)<\\/tag>/gi',
+    replaceString: '$1',
+    trimStrings: [],
+    mode: 'surface',
+    scope: 'ai',
+    enabled: true,
+    bindType: activeCtx.bindType,
+    characterId: activeCtx.characterId,
+    groupId: null,
+    source: 'manual',
+  };
+
+  const charOptionsHtml = (state.characters || []).map(c => (
+    `<option value="${escapeHtml(c.id)}" ${c.id === r.characterId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+  )).join('');
+
+  const buildRegexGroupOptions = (bType, cId, activeGid) => {
+    const groups = getScopedRegexGroups(bType, cId);
+    let opts = `<option value="" ${!activeGid ? 'selected' : ''}>未分组</option>`;
+    for (const g of groups) {
+      opts += `<option value="${escapeHtml(g.id)}" ${g.id === activeGid ? 'selected' : ''}>${escapeHtml(g.name)}</option>`;
+    }
+    return opts;
+  };
+
+  openModal({
+    title: existingRule ? '编辑正则规则与分组' : '新建正则规则',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label">规则名称</label>
+        <input type="text" id="m-rx-name" class="input-field" value="${escapeHtml(r.name)}" placeholder="例如：状态栏转 HTML 卡片" />
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">正则作用域</label>
+          <select id="m-rx-bind" class="select-field">
+            <option value="global" ${r.bindType !== 'character' ? 'selected' : ''}>全局正则（所有角色生效）</option>
+            <option value="character" ${r.bindType === 'character' ? 'selected' : ''} ${(state.characters || []).length === 0 ? 'disabled' : ''}>角色局部正则（仅绑定角色生效）</option>
+          </select>
+        </div>
+        <div class="form-group" id="m-rx-char-wrap" style="display:${r.bindType === 'character' ? 'flex' : 'none'};">
+          <label class="form-label">绑定角色</label>
+          <select id="m-rx-char" class="select-field">${charOptionsHtml}</select>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label">所属正则分组</label>
+          <select id="m-rx-group" class="select-field">${buildRegexGroupOptions(r.bindType || 'global', r.characterId, r.groupId)}</select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">处理方式（酒馆双模式）</label>
+          <select id="m-rx-mode" class="select-field">
+            <option value="surface" ${r.mode !== 'direct' ? 'selected' : ''}>表面处理（仅渲染层生效，不改原文）</option>
+            <option value="direct" ${r.mode === 'direct' ? 'selected' : ''}>直接处理（执行时永久改写储存原文）</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">作用楼层范围</label>
+        <select id="m-rx-scope" class="select-field">
+          <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI / 角色回复</option>
+          <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户消息</option>
+          <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部楼层</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">查找正则表达式（支持酒馆 <code>/表达式/flags</code> 格式或纯正则）</label>
+        <input type="text" id="m-rx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">替换为（支持 <code>$1</code> 捕获组、HTML 标签及 <code>{{user}}</code> / <code>{{char}}</code>）</label>
+        <textarea id="m-rx-replace" class="textarea-field code-editor" rows="5">${escapeHtml(r.replaceString)}</textarea>
+      </div>
+      <div class="form-group">
+        <label class="form-label">修剪字符串 Trim Strings（可选，每行一个，与酒馆一致）</label>
+        <textarea id="m-rx-trim" class="textarea-field code-editor" rows="2">${escapeHtml((r.trimStrings || []).join('\n'))}</textarea>
+      </div>
+    `,
+    footerButtons: [
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存规则',
+        className: 'btn-primary',
+        onClick: async () => {
+          const findRegex = $('m-rx-find').value.trim();
+          if (!findRegex) {
+            showToast('查找正则不能为空');
+            return;
+          }
+          const bindType = $('m-rx-bind').value === 'character' ? 'character' : 'global';
+          const characterId = bindType === 'character' ? ($('m-rx-char').value || state.characters[0]?.id || null) : null;
+          const groupId = $('m-rx-group').value || null;
+
+          const updated = {
+            id: r.id,
+            name: $('m-rx-name').value.trim() || '未命名正则',
+            findRegex,
+            replaceString: $('m-rx-replace').value,
+            trimStrings: $('m-rx-trim').value.split('\n').map(s => s.trim()).filter(Boolean),
+            mode: $('m-rx-mode').value,
+            scope: $('m-rx-scope').value,
+            enabled: r.enabled,
+            bindType,
+            characterId,
+            groupId,
+            source: r.source || 'manual',
+            order: typeof r.order === 'number' ? r.order : state.regexRules.length,
+          };
+
+          if (existingRule) {
+            const idx = state.regexRules.findIndex(x => x.id === r.id);
+            if (idx !== -1) state.regexRules[idx] = updated;
+          } else {
+            state.regexRules.push(updated);
+          }
+
+          await saveVaultState(state);
+          closeModal();
+          renderRegexList();
+          renderArchiveList();
+          renderReader();
+          updateSandboxPreview();
+          showToast('正则规则已保存');
+        },
+      },
+    ],
+  });
+
+  const refreshGroupDropdown = () => {
+    const bType = $('m-rx-bind').value === 'character' ? 'character' : 'global';
+    $('m-rx-char-wrap').style.display = bType === 'character' ? 'flex' : 'none';
+    const cId = bType === 'character' ? $('m-rx-char').value : null;
+    $('m-rx-group').innerHTML = buildRegexGroupOptions(bType, cId, '');
+  };
+
+  $('m-rx-bind').addEventListener('change', refreshGroupDropdown);
+  $('m-rx-char').addEventListener('change', refreshGroupDropdown);
+}
+
+function updateSandboxPreview() {
+  const raw = $('sandbox-raw-input').value;
+  const { bindType, characterId } = getActiveRegexContext();
+  const charObj = characterId ? getCharacterById(characterId) : null;
+  const macroCtx = {
+    userName: state.settings.fallbackUserName || '旅人',
+    charName: charObj?.name || '林栖',
+  };
+  const rulesToRun = bindType === 'character' && characterId
+    ? [...getGlobalRegexRules(), ...getCharacterLocalRules(characterId)]
+    : getGlobalRegexRules();
+
+  const afterRegex = applyRegexPipeline(raw, rulesToRun, {
+    mode: 'surface',
+    isUser: false,
+    macroCtx,
+  });
+  const { html, extractedStyles } = renderFloorMarkup(afterRegex, macroCtx);
+  const defaultTheme = state.cssThemes.find(t => t.id === state.settings.defaultCssThemeId) || state.cssThemes[0];
+  mountShadowFloor($('sandbox-preview-host'), {
+    html,
+    extractedStyles,
+    globalCss: defaultTheme ? defaultTheme.css : '',
+  });
+}
+
+/* -------------------- CSS Studio -------------------- */
+function renderCssStudio() {
+  const sel = $('css-theme-selector');
+  const currentId = state.settings.defaultCssThemeId || state.cssThemes[0]?.id;
+  sel.innerHTML = state.cssThemes.map(t => (
+    `<option value="${escapeHtml(t.id)}" ${t.id === currentId ? 'selected' : ''}>${escapeHtml(t.name)}</option>`
+  )).join('');
+
+  const activeTheme = state.cssThemes.find(t => t.id === sel.value) || state.cssThemes[0];
+  if (activeTheme) {
+    $('css-theme-name-input').value = activeTheme.name;
+    $('css-code-editor').value = activeTheme.css;
+  }
+}
+
+/* -------------------- Sync, Local Receiver & Full Vault Backup -------------------- */
+function buildFullBackupObject() {
+  return {
+    ...state,
+    type: 'st_vault_full_backup',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+  };
+}
+
+function buildConfigOnlyBackupObject() {
+  return {
+    type: 'st_vault_config_backup',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    settings: state.settings,
+    regexGroups: state.regexGroups,
+    regexRules: state.regexRules,
+    cssThemes: state.cssThemes,
+  };
+}
+
+async function applyParsedBackupObject(parsed, mode) {
+  if (!parsed || (!Array.isArray(parsed.archives) && !Array.isArray(parsed.regexRules) && !Array.isArray(parsed.cssThemes))) {
+    throw new Error('不是有效的备份数据格式');
+  }
+  if (mode === 'replace') {
+    state = replaceVaultStates(state, parsed);
+    showToast(`还原成功：当前共 ${state.characters.length} 个角色、${state.archives.length} 篇归档、${state.regexRules.length} 条正则`);
+  } else {
+    state = mergeVaultStates(state, parsed);
+    showToast(`合并成功：当前共 ${state.characters.length} 个角色、${state.archives.length} 篇归档、${state.regexRules.length} 条正则`);
+  }
+  currentArchiveId = state.archives[0]?.id || null;
+  selectedCharacterId = null;
+  applyAppTheme(state.settings.theme);
+  applyReaderFontSize(state.settings.readerFontSize || 15);
+  syncOpsDrawerUi();
+  await saveVaultState(state);
+  renderArchiveList();
+  renderReader();
+  renderSyncStats();
+}
+
+function openTextBackupModal() {
+  const fullJson = JSON.stringify(buildFullBackupObject());
+  openModal({
+    title: '复制 / 粘贴全量备份码（免文件下载迁移）',
+    bodyHtml: `
+      <p style="margin-top:0; font-size:13px; color:var(--text-secondary);">
+        当手机浏览器或内嵌窗口限制文件下载时，可直接复制下方完整备份码（包含所有角色与分组、聊天消息、全局与角色局部正则、CSS 方案及本地设置），在新设备粘贴即可一键还原。
+      </p>
+      <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm btn-primary" id="m-btn-copy-backup">一键复制当前全部备份码</button>
+        <button type="button" class="btn btn-sm" id="m-btn-fill-config-only">切换为仅复制配置（正则+CSS+设置）</button>
+        <button type="button" class="btn btn-sm" id="m-btn-clear-paste">清空输入框以准备粘贴导入</button>
+      </div>
+      <textarea id="m-backup-textarea" class="textarea-field code-editor" rows="10">${escapeHtml(fullJson)}</textarea>
+    `,
+    footerButtons: [
+      { label: '关闭', onClick: closeModal },
+      {
+        label: '粘贴合并导入',
+        onClick: async () => {
+          try {
+            const parsed = JSON.parse($('m-backup-textarea').value.trim());
+            await applyParsedBackupObject(parsed, 'merge');
+            closeModal();
+          } catch (err) {
+            showToast('备份码解析失败: ' + err.message);
+          }
+        },
+      },
+      {
+        label: '粘贴覆盖还原',
+        className: 'btn-danger',
+        onClick: async () => {
+          try {
+            const parsed = JSON.parse($('m-backup-textarea').value.trim());
+            await applyParsedBackupObject(parsed, 'replace');
+            closeModal();
+          } catch (err) {
+            showToast('备份码解析失败: ' + err.message);
+          }
+        },
+      },
+    ],
+  });
+
+  $('m-btn-copy-backup').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('m-backup-textarea').value);
+      showToast('已复制完整备份码到剪贴板');
+    } catch (_) {
+      $('m-backup-textarea').select();
+      document.execCommand('copy');
+      showToast('已选中并复制备份码');
+    }
+  });
+
+  $('m-btn-fill-config-only').addEventListener('click', () => {
+    $('m-backup-textarea').value = JSON.stringify(buildConfigOnlyBackupObject());
+    showToast('已切换为纯配置备份码（全部正则 + CSS + 本地设置）');
+  });
+
+  $('m-btn-clear-paste').addEventListener('click', () => {
+    $('m-backup-textarea').value = '';
+    $('m-backup-textarea').focus();
+  });
+}
+
+async function shareStaticDownloadViaSystem(url, filename, mimeType) {
+  try {
+    showToast('正在准备文件以唤起手机系统分享...');
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    const res = await shareBlobViaSystemSheet(filename, blob, mimeType);
+    if (!res.shared) {
+      window.open(url, '_blank', 'noopener');
+      showToast('当前内置窗口不支持系统文件分享，已尝试外跳浏览器下载');
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    window.open(url, '_blank', 'noopener');
+  }
+}
+
+function renderSyncStats() {
+  const totalCharsCount = (state.characters || []).length;
+  const totalArchives = state.archives.length;
+  const totalFloors = state.archives.reduce((sum, a) => sum + (a.messages?.length || 0), 0);
+  const globalRxCount = getGlobalRegexRules().length;
+  const charRxCount = state.regexRules.filter(r => r.bindType === 'character').length;
+  const approxBytes = new Blob([JSON.stringify(state)]).size;
+  const sizeKb = (approxBytes / 1024).toFixed(1);
+
+  $('vault-stats-box').innerHTML = `
+    <strong>本地可导出内容清单（v2 三级结构）：</strong><br />
+    · 角色与归档：<strong>${totalCharsCount}</strong> 位角色 · <strong>${totalArchives}</strong> 篇记录（共 <strong>${totalFloors}</strong> 层楼 / 含分支）<br />
+    · 正则规则配置：<strong>${globalRxCount}</strong> 条全局正则 + <strong>${charRxCount}</strong> 条角色局部正则 · <strong>${(state.regexGroups || []).length}</strong> 个正则分组<br />
+    · CSS 渲染方案：<strong>${state.cssThemes.length}</strong> 套主题方案（含各篇独立附加 CSS）<br />
+    · 本地偏好配置：日夜主题、字号 (${state.settings.readerFontSize || 15}px) 与视图设置 · 总计约 <strong>${sizeKb} KB</strong>
+  `;
+
+  $('chk-auto-direct-on-import').checked = Boolean(state.settings.autoDirectOnImport);
+  $('import-default-folder').value = state.settings.defaultImportFolder || DEFAULT_GROUP_NAME;
+  $('import-fallback-user').value = state.settings.fallbackUserName || 'User';
+  updateReceiverUi();
+}
+
+function updateReceiverUi() {
+  const badge = $('receiver-status-badge');
+  const btn = $('btn-toggle-receiver');
+  const dot = $('nav-receiver-dot');
+
+  if (receiverOnline) {
+    badge.textContent = '监听中 127.0.0.1:9527';
+    badge.className = 'badge badge-surface';
+    btn.textContent = '关闭本地接收';
+    dot.classList.add('online');
+  } else {
+    badge.textContent = '未开启（零后台消耗）';
+    badge.className = 'badge';
+    btn.textContent = '开启本地接收';
+    dot.classList.remove('online');
+  }
+}
+
+async function ingestNewArchiveObject(importBundle) {
+  const { archive, targetCharacter, targetGroup, importedCharacterRegex } = importBundle;
+  const charObj = ensureCharacter(state, targetCharacter?.name || archive.charName, targetCharacter?.avatar || '');
+  const groupId = ensureCharacterGroup(charObj, targetGroup);
+
+  archive.characterId = charObj.id;
+  archive.groupId = groupId;
+  archive.charName = archive.charName || charObj.name;
+
+  // Merge imported character-scoped regex into first-class character local regex rules
+  const addedRx = mergeCharacterRegexRules(state, charObj.id, importedCharacterRegex || []);
+
+  let autoCleaned = 0;
+  if (state.settings.autoDirectOnImport) {
+    autoCleaned = runDirectRegexOnArchive(archive, { silent: true });
+  }
+
+  state.archives.unshift(archive);
+  selectedCharacterId = charObj.id;
+  collapsedArchiveGroupIds.delete(groupId);
+  currentArchiveId = archive.id;
+  await saveVaultState(state);
+  renderArchiveList();
+  renderReader();
+  renderSyncStats();
+
+  const groupName = getCharacterGroupName(charObj, groupId);
+  const rxHint = addedRx > 0 ? `，已入库 ${addedRx} 条角色局部正则` : '';
+  const cleanHint = autoCleaned > 0 ? `，自动直接清洗 ${autoCleaned} 楼` : '';
+  showToast(`已归入「${charObj.name} / ${groupName}」（${archive.messages.length} 楼${rxHint}${cleanHint}）`);
+}
+
+/* Global hook invoked by Android Native Local HTTP Receiver (127.0.0.1:9527) */
+window.__onNativeStArchivePush = async (rawJsonStr) => {
+  try {
+    const bundle = parseArchiveFromContent(rawJsonStr, '酒馆直传归档.stbox.json', {
+      defaultGroup: state.settings.defaultImportFolder,
+      fallbackUser: state.settings.fallbackUserName,
+    });
+    await ingestNewArchiveObject(bundle);
+  } catch (err) {
+    console.error('[ST Vault] Failed to ingest pushed archive:', err);
+    showToast('接收酒馆推送解析失败: ' + err.message);
+  }
+};
+
+/* -------------------- Event Bindings -------------------- */
+async function initApp() {
+  state = await loadVaultState();
+  currentArchiveId = state.archives[0]?.id || null;
+
+  applyAppTheme(state.settings.theme);
+  applyReaderFontSize(state.settings.readerFontSize || 15);
+  syncOpsDrawerUi();
+  $('sandbox-raw-input').value = SANDBOX_SAMPLE_TEXT;
+
+  // Check if Android native receiver is already running
+  if (window.AndroidBridge && typeof window.AndroidBridge.isReceiverRunning === 'function') {
+    receiverOnline = Boolean(window.AndroidBridge.isReceiverRunning());
+  } else {
+    // In Web Preview mode, check if compiled APK download endpoint is served
+    fetch('/downloads/st-vault-v1.0.0.apk', { method: 'HEAD' })
+      .then(r => {
+        if (r.ok && $('preview-download-card')) {
+          $('preview-download-card').style.display = 'block';
+        }
+      })
+      .catch(() => {});
+  }
+
+  renderFolderChips();
+  renderArchiveList();
+  renderReader();
+  updateReceiverUi();
+
+  // Main nav buttons
+  document.querySelectorAll('.side-rail .nav-btn[data-target]').forEach(btn => {
+    btn.addEventListener('click', () => switchMainView(btn.dataset.target));
+  });
+
+  $('btn-goto-backup').addEventListener('click', () => switchMainView('view-sync'));
+
+  $('btn-theme-toggle').addEventListener('click', async () => {
+    applyAppTheme(state.settings.theme === 'dark' ? 'light' : 'dark');
+    await saveVaultState(state);
+  });
+
+  $('modal-close-btn').addEventListener('click', closeModal);
+  $('modal-backdrop').addEventListener('click', (e) => {
+    if (e.target === $('modal-backdrop')) closeModal();
+  });
+
+  // Mobile Back button in Library
+  $('btn-mobile-back').addEventListener('click', () => {
+    $('view-library').setAttribute('data-mobile-detail', 'false');
+  });
+
+  // Collapsible Reader Operations Drawer
+  $('btn-toggle-ops-drawer').addEventListener('click', async () => {
+    state.settings.opsCollapsed = !isOpsDrawerCollapsed();
+    syncOpsDrawerUi();
+    await saveVaultState(state);
+  });
+
+  // Fullscreen Immersive Reading Mode
+  $('btn-enter-immersive').addEventListener('click', () => {
+    setImmersiveMode(true);
+    showToast('已进入全屏沉浸阅读，点右下角胶囊可退出');
+  });
+
+  $('btn-exit-immersive').addEventListener('click', () => {
+    setImmersiveMode(false);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.body.classList.contains('immersive-reading')) {
+      setImmersiveMode(false);
+    }
+  });
+
+  // Font Size controls
+  $('btn-font-smaller').addEventListener('click', async () => {
+    applyReaderFontSize((state.settings.readerFontSize || 15) - 1);
+    await saveVaultState(state);
+  });
+
+  $('btn-font-larger').addEventListener('click', async () => {
+    applyReaderFontSize((state.settings.readerFontSize || 15) + 1);
+    await saveVaultState(state);
+  });
+
+  // Search input
+  $('search-archives-input').addEventListener('input', (e) => {
+    searchQuery = e.target.value;
+    renderArchiveList();
+  });
+
+  // Library header actions
+  $('btn-new-archive').addEventListener('click', openNewArchiveModal);
+  $('btn-quick-import').addEventListener('click', () => $('file-input-archive').click());
+  $('btn-import-single-file').addEventListener('click', () => $('file-input-archive').click());
+  $('btn-back-to-chars').addEventListener('click', () => {
+    selectedCharacterId = null;
+    renderArchiveList();
+  });
+  $('btn-new-char-group').addEventListener('click', () => {
+    const ch = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;
+    if (ch) openNewCharGroupModal(ch);
+  });
+
+  // Reader toolbar actions
+  $('btn-quick-regex-drawer').addEventListener('click', () => {
+    openQuickActiveRegexModal(null);
+  });
+
+  // In-page search controls
+  $('btn-toggle-inpage-search').addEventListener('click', () => {
+    if (inPageSearchOpen) closeInPageSearch();
+    else openInPageSearch();
+  });
+
+  $('btn-inpage-close').addEventListener('click', closeInPageSearch);
+
+  $('inpage-search-input').addEventListener('input', (e) => {
+    inPageSearchQuery = e.target.value;
+    inPageActiveIdx = 0;
+    renderReader();
+    if (inPageMatchMarks.length > 0) {
+      activateInPageMatch(0, { scroll: true });
+    }
+  });
+
+  $('inpage-search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (inPageMatchMarks.length > 0) {
+        activateInPageMatch(inPageActiveIdx + (e.shiftKey ? -1 : 1));
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeInPageSearch();
+    }
+  });
+
+  $('btn-inpage-prev').addEventListener('click', () => {
+    if (inPageMatchMarks.length > 0) activateInPageMatch(inPageActiveIdx - 1);
+  });
+
+  $('btn-inpage-next').addEventListener('click', () => {
+    if (inPageMatchMarks.length > 0) activateInPageMatch(inPageActiveIdx + 1);
+  });
+
+  // Collapsible floor jumper controls
+  $('btn-jumper-toggle').addEventListener('click', () => {
+    jumperExpanded = !jumperExpanded;
+    syncFloorJumperUi(getCurrentArchive()?.messages?.length || 0);
+  });
+
+  $('btn-jumper-close').addEventListener('click', () => {
+    jumperExpanded = false;
+    syncFloorJumperUi(getCurrentArchive()?.messages?.length || 0);
+  });
+
+  $('btn-floor-prev').addEventListener('click', () => {
+    jumpToFloor(currentVisibleFloor - 1);
+  });
+
+  $('btn-floor-next').addEventListener('click', () => {
+    jumpToFloor(currentVisibleFloor + 1);
+  });
+
+  $('floor-jumper-slider').addEventListener('input', (e) => {
+    const total = getCurrentArchive()?.messages?.length || 1;
+    const target = Number(e.target.value);
+    $('floor-jumper-readout').textContent = `#${target} / ${total}`;
+    $('floor-jumper-fab-label').textContent = `#${target}/${total}`;
+    jumpToFloor(target, { instant: true });
+  });
+
+  $('btn-toggle-surface').addEventListener('click', async () => {
+    state.settings.surfaceEnabled = !state.settings.surfaceEnabled;
+    await saveVaultState(state);
+    renderReader();
+    showToast(state.settings.surfaceEnabled ? '已开启表面正则渲染' : '已关闭表面正则（显示底层原文）');
+  });
+
+  $('btn-run-direct').addEventListener('click', () => {
+    const arch = getCurrentArchive();
+    if (!arch) return;
+    const directRules = getEffectiveRulesForArchive(arch).filter(r => r.enabled && r.mode === 'direct');
+    if (directRules.length === 0) {
+      showToast('没有已启用的【直接处理】规则，请先前往「正则」页启用');
+      return;
+    }
+
+    openModal({
+      title: '确认执行【直接处理】正则？',
+      bodyHtml: `
+        <p style="margin-top:0; font-size:13.5px; color:var(--text-secondary);">
+          即将对「<strong>${escapeHtml(arch.title)}</strong>」的全部 ${arch.messages.length} 层楼（含重 Roll 分支）运行以下 <strong>${directRules.length}</strong> 条直接处理规则，<strong>直接改写储存原文</strong>：
+        </p>
+        <ul style="font-size:13px; padding-left:20px;">
+          ${directRules.map(r => `<li><strong>${escapeHtml(r.name)}</strong> <code>${escapeHtml(r.findRegex)}</code></li>`).join('')}
+        </ul>
+      `,
+      footerButtons: [
+        { label: '取消', onClick: closeModal },
+        {
+          label: '确认永久处理',
+          className: 'btn-primary',
+          onClick: async () => {
+            const count = runDirectRegexOnArchive(arch);
+            await saveVaultState(state);
+            closeModal();
+            renderArchiveList();
+            renderReader();
+            showToast(`直接处理完成，共清洗修改了 ${count} 层楼`);
+          },
+        },
+      ],
+    });
+  });
+
+  $('btn-toggle-viewmode').addEventListener('click', async () => {
+    state.settings.viewMode = state.settings.viewMode === 'novel' ? 'floor' : 'novel';
+    await saveVaultState(state);
+    renderReader();
+  });
+
+  $('btn-doc-settings').addEventListener('click', () => {
+    openArchiveSettingsModal(getCurrentArchive());
+  });
+
+  $('btn-add-floor').addEventListener('click', async () => {
+    const arch = getCurrentArchive();
+    if (!arch) return;
+    const newFloor = {
+      id: 'm_' + Date.now(),
+      name: arch.charName || '角色',
+      is_user: false,
+      send_date: new Date().toLocaleString('zh-CN'),
+      swipe_id: 0,
+      swipes: [''],
+      mes: '',
+    };
+    arch.messages.push(newFloor);
+    arch.updatedAt = Date.now();
+    await saveVaultState(state);
+    renderReader();
+    openEditFloorModal(arch, newFloor, arch.messages.length - 1);
+  });
+
+  $('reader-css-select').addEventListener('change', async (e) => {
+    const arch = getCurrentArchive();
+    if (arch) {
+      arch.cssThemeId = e.target.value;
+      await saveVaultState(state);
+      renderReader();
+    }
+  });
+
+  // Infinite scroll for huge chat logs + live floor jumper sync
+  let floorScrollRaf = 0;
+  $('reader-scroll-container').addEventListener('scroll', (e) => {
+    const el = e.target;
+    const arch = getCurrentArchive();
+    if (!arch) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+      if (renderedFloorLimit < arch.messages.length) {
+        renderedFloorLimit += 60;
+        renderReader();
+      }
+    }
+    if (!floorScrollRaf) {
+      floorScrollRaf = requestAnimationFrame(() => {
+        floorScrollRaf = 0;
+        detectVisibleFloorOnScroll();
+      });
+    }
+  });
+
+  // Regex Studio events (Scope: Global vs Character Local + Regex Groups)
+  $('regex-scope-tabs').querySelectorAll('.chip').forEach(tab => {
+    tab.addEventListener('click', () => {
+      regexBindTab = tab.dataset.bind === 'character' ? 'character' : 'global';
+      if (regexBindTab === 'character' && !regexSelectedCharId) {
+        regexSelectedCharId = selectedCharacterId || state.characters[0]?.id || null;
+      }
+      renderRegexList();
+      updateSandboxPreview();
+    });
+  });
+
+  $('regex-char-select').addEventListener('change', (e) => {
+    regexSelectedCharId = e.target.value || null;
+    renderRegexList();
+    updateSandboxPreview();
+  });
+
+  $('btn-new-regex-group').addEventListener('click', openNewRegexGroupModal);
+
+  $('regex-filter-tabs').querySelectorAll('.chip').forEach(tab => {
+    tab.addEventListener('click', () => {
+      $('regex-filter-tabs').querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      tab.classList.add('active');
+      regexTabFilter = tab.dataset.filter;
+      renderRegexList();
+    });
+  });
+
+  $('btn-new-regex').addEventListener('click', () => openRegexEditModal(null));
+  $('btn-import-st-regex').addEventListener('click', () => $('file-input-st-regex').click());
+  $('btn-export-regex').addEventListener('click', () => {
+    const { bindType, characterId } = getActiveRegexContext();
+    const list = bindType === 'character' && characterId
+      ? getCharacterLocalRules(characterId)
+      : getGlobalRegexRules();
+    const suffix = bindType === 'character' && characterId
+      ? (getCharacterById(characterId)?.name || 'character').replace(/[\\/:*?"<>|]/g, '_')
+      : 'global';
+    downloadTextFile(`st-vault-regex-${suffix}.json`, JSON.stringify(list, null, 2));
+    showToast(`已导出当前${bindType === 'character' ? '角色局部' : '全局'}正则 (${list.length} 条)`);
+  });
+
+  $('sandbox-raw-input').addEventListener('input', updateSandboxPreview);
+  $('btn-reset-sandbox').addEventListener('click', () => {
+    $('sandbox-raw-input').value = SANDBOX_SAMPLE_TEXT;
+    updateSandboxPreview();
+  });
+
+  // CSS Studio events
+  $('css-theme-selector').addEventListener('change', (e) => {
+    state.settings.defaultCssThemeId = e.target.value;
+    saveVaultState(state);
+    renderCssStudio();
+  });
+
+  $('btn-save-css-theme').addEventListener('click', async () => {
+    const selId = $('css-theme-selector').value;
+    const theme = state.cssThemes.find(t => t.id === selId);
+    if (!theme) return;
+    theme.name = $('css-theme-name-input').value.trim() || theme.name;
+    theme.css = $('css-code-editor').value;
+    state.settings.defaultCssThemeId = theme.id;
+    await saveVaultState(state);
+    renderCssStudio();
+    showToast('CSS 渲染方案已保存并设为默认');
+  });
+
+  $('btn-new-css-theme').addEventListener('click', async () => {
+    const newTheme = {
+      id: 'css_' + Date.now(),
+      name: '自定义 CSS 方案 ' + (state.cssThemes.length + 1),
+      css: `.st-msg {\n  line-height: 1.75;\n}\n.st-quote {\n  color: #f0a868;\n}\n`,
+    };
+    state.cssThemes.push(newTheme);
+    state.settings.defaultCssThemeId = newTheme.id;
+    await saveVaultState(state);
+    renderCssStudio();
+    showToast('已新建 CSS 方案');
+  });
+
+  $('btn-delete-css-theme').addEventListener('click', async () => {
+    if (state.cssThemes.length <= 1) {
+      showToast('至少需要保留一套 CSS 方案');
+      return;
+    }
+    const selId = $('css-theme-selector').value;
+    state.cssThemes = state.cssThemes.filter(t => t.id !== selId);
+    state.settings.defaultCssThemeId = state.cssThemes[0].id;
+    await saveVaultState(state);
+    renderCssStudio();
+    showToast('已删除该 CSS 方案');
+  });
+
+  // Mobile APK & Extension System Share Buttons
+  $('btn-share-apk').addEventListener('click', () => {
+    shareStaticDownloadViaSystem(
+      '/downloads/st-vault-v1.0.0.apk',
+      'st-vault-v1.0.0.apk',
+      'application/vnd.android.package-archive'
+    );
+  });
+
+  $('btn-share-ext').addEventListener('click', () => {
+    shareStaticDownloadViaSystem(
+      '/downloads/st-vault-exporter-extension.zip',
+      'st-vault-exporter-extension.zip',
+      'application/zip'
+    );
+  });
+
+  // Sync & Backup events
+  $('btn-toggle-receiver').addEventListener('click', () => {
+    if (window.AndroidBridge && typeof window.AndroidBridge.startReceiver === 'function') {
+      if (!receiverOnline) {
+        receiverOnline = Boolean(window.AndroidBridge.startReceiver(9527));
+        showToast(receiverOnline ? '本地接收端已启动 (127.0.0.1:9527)' : '端口启动失败');
+      } else {
+        window.AndroidBridge.stopReceiver();
+        receiverOnline = false;
+        showToast('已关闭本地接收端');
+      }
+    } else {
+      receiverOnline = !receiverOnline;
+      showToast(
+        receiverOnline
+          ? '预览接收状态已开启（安卓 APK 内将真实监听 127.0.0.1:9527）'
+          : '已关闭本地接收状态'
+      );
+    }
+    updateReceiverUi();
+  });
+
+  $('btn-simulate-st-push').addEventListener('click', async () => {
+    const mockPayload = {
+      type: 'st_vault_package',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      title: '酒馆一键直传 · 午夜列车档案',
+      targetCharacter: {
+        name: '伊芙琳',
+        avatar: '',
+      },
+      targetGroup: null,
+      userName: state.settings.fallbackUserName || '旅人',
+      selectedFloors: [1, 2],
+      characterRegex: [
+        {
+          scriptName: '列车车票标签转卡片',
+          findRegex: '/\\[车票[:：]([^|\\]]+)\\|座位[:：]([^\\]]+)\\]/g',
+          replaceString: '<div class="st-status-card"><div class="st-status-item"><span class="k">车次区间</span><span class="v">$1</span></div><div class="st-status-item"><span class="k">车厢席位</span><span class="v">$2</span></div></div>',
+          placement: [2],
+          markdownOnly: true,
+        },
+      ],
+      messages: [
+        {
+          name: '伊芙琳',
+          is_user: false,
+          send_date: new Date().toLocaleTimeString('zh-CN'),
+          mes: `<thinking>\n测试从酒馆扩展直传过来的对话，仅附带当前角色卡的局部正则。\n</thinking>\n*列车穿过长长的雪山隧道，车厢顶灯闪烁了两下。{{char}}将一张烫金的旧车票推过桌面。*\n\n“拿好，{{user}}。过了这一站，这段记录就不会留在外面的时间线里了。”\n\n[车票：北境特快 09 号 |座位：3 车厢 12A]`,
+        },
+        {
+          name: state.settings.fallbackUserName || '旅人',
+          is_user: true,
+          send_date: new Date().toLocaleTimeString('zh-CN'),
+          mes: `*接过车票收进大衣内袋。*\n\n“正合我意，这下再也不用担心手机剪贴板装不下了。”`,
+        },
+      ],
+    };
+    await window.__onNativeStArchivePush(JSON.stringify(mockPayload));
+    switchMainView('view-library');
+    $('view-library').setAttribute('data-mobile-detail', 'true');
+  });
+
+  $('chk-auto-direct-on-import').addEventListener('change', async (e) => {
+    state.settings.autoDirectOnImport = e.target.checked;
+    await saveVaultState(state);
+  });
+
+  $('import-default-folder').addEventListener('change', async (e) => {
+    state.settings.defaultImportFolder = e.target.value.trim() || DEFAULT_GROUP_NAME;
+    await saveVaultState(state);
+  });
+
+  $('import-fallback-user').addEventListener('change', async (e) => {
+    state.settings.fallbackUserName = e.target.value.trim() || 'User';
+    await saveVaultState(state);
+  });
+
+  // File Input: Single/Multi Archive (.stbox / .jsonl / .txt)
+  $('file-input-archive').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const bundle = parseArchiveFromContent(text, file.name, {
+          defaultGroup: state.settings.defaultImportFolder,
+          fallbackUser: state.settings.fallbackUserName,
+        });
+        await ingestNewArchiveObject(bundle);
+        switchMainView('view-library');
+        $('view-library').setAttribute('data-mobile-detail', 'true');
+      } catch (err) {
+        showToast(`导入 ${file.name} 失败: ${err.message}`);
+      }
+    }
+    e.target.value = '';
+  });
+
+  // File Input: SillyTavern Regex JSON (imports into currently selected Global or Character Local scope)
+  $('file-input-st-regex').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    const { bindType, characterId } = getActiveRegexContext();
+    if (bindType === 'character' && !characterId) {
+      showToast('请先选择或创建角色，再导入角色局部正则');
+      e.target.value = '';
+      return;
+    }
+
+    let added = 0;
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (bindType === 'character') {
+          added += mergeCharacterRegexRules(state, characterId, Array.isArray(parsed) ? parsed : [parsed]);
+        } else {
+          const rules = normalizeImportedRegexRules(parsed, {
+            bindType: 'global',
+            characterId: null,
+            groupId: null,
+            source: 'imported',
+          });
+          state.regexRules.push(...rules);
+          added += rules.length;
+        }
+      } catch (err) {
+        showToast(`解析正则文件 ${file.name} 失败`);
+      }
+    }
+    if (added > 0) {
+      await saveVaultState(state);
+      renderRegexList();
+      renderArchiveList();
+      renderReader();
+      updateSandboxPreview();
+      showToast(`成功导入 ${added} 条${bindType === 'character' ? '角色局部' : '全局'}正则规则（位于未分组）`);
+    }
+    e.target.value = '';
+  });
+
+  // Full Migration Export (Messages + Regex + CSS + Settings)
+  $('btn-export-all-vault').addEventListener('click', async () => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    const jsonStr = JSON.stringify(buildFullBackupObject(), null, 2);
+    await downloadTextFile(`st-vault-all-data-${stamp}.stvault.json`, jsonStr);
+    showToast('已触发导出全部数据（消息 + 正则 + CSS + 本地设置）');
+  });
+
+  // Mobile System Share Export for Full Backup
+  $('btn-share-all-vault').addEventListener('click', async () => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    const filename = `st-vault-all-data-${stamp}.json`;
+    const jsonStr = JSON.stringify(buildFullBackupObject(), null, 2);
+    try {
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const res = await shareBlobViaSystemSheet(filename, blob, 'application/json');
+      if (!res.shared) {
+        await downloadTextFile(filename, jsonStr);
+      }
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        await downloadTextFile(filename, jsonStr);
+      }
+    }
+  });
+
+  // Config-Only Export (All Regex + All CSS + Settings, excluding chat logs)
+  $('btn-export-config-only').addEventListener('click', async () => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    const jsonStr = JSON.stringify(buildConfigOnlyBackupObject(), null, 2);
+    await downloadTextFile(`st-vault-configs-${stamp}.json`, jsonStr);
+    showToast('已导出本地配置包（全部正则 + CSS 方案 + 阅读设置）');
+  });
+
+  // Copy/Paste Backup Code Modal (Zero-download migration guarantee)
+  $('btn-text-backup-modal').addEventListener('click', openTextBackupModal);
+
+  $('btn-import-merge-vault').addEventListener('click', () => {
+    vaultImportMode = 'merge';
+    $('file-input-full-vault').click();
+  });
+
+  $('btn-import-replace-vault').addEventListener('click', () => {
+    vaultImportMode = 'replace';
+    $('file-input-full-vault').click();
+  });
+
+  $('file-input-full-vault').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      await applyParsedBackupObject(parsed, vaultImportMode);
+    } catch (err) {
+      showToast('读取备份文件失败: ' + err.message);
+    }
+  });
+}
+
+initApp();

@@ -1,0 +1,37 @@
+name: Sync SillyTavern Extension
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'sillytavern-extension/**'
+      - '.github/workflows/sync-extension.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Copy extension files and force-push to st-extension branch
+        run: |
+          SRC_DIR="sillytavern-extension/st-vault-exporter"
+          TMP_DIR="$(mktemp -d)"
+
+          cp -r "${SRC_DIR}/." "${TMP_DIR}/"
+
+          cd "${TMP_DIR}"
+          git init -b st-extension
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync SillyTavern extension from main (${GITHUB_SHA::7})"
+
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin st-extension
