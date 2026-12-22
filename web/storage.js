@@ -13,6 +13,8 @@ const DB_NAME = 'st_vault_indexeddb';
 const STORE_NAME = 'kv_store';
 const STATE_KEY = 'vault_state_v1';
 const READER_BG_KEY = 'reader_bg_image_v1';
+const CUSTOM_FONTS_META_KEY = 'custom_fonts_meta_v1';
+const CUSTOM_FONT_DATA_PREFIX = 'custom_font_data_v1:';
 
 function genId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -91,8 +93,11 @@ export const DEFAULT_READER_STYLE = {
   bgBlur: 0,            // 0..24 (px) — applied ONLY to independent background layer
   textColor: '',        // '' = follow theme ink default
   quoteColor: '',       // '' = follow theme crimson/brick default
-  fontFamily: 'serif',  // 'serif' | 'sans' | 'system'
+  dialogueColorEnabled: false, // independent Chinese quote pair coloring toggle
+  dialogueColor: '',    // '' = follow quote/theme accent when enabled
+  fontFamily: 'serif',  // 'serif' | 'sans' | 'system' | 'custom:<id>'
   fontSize: 16,         // 12..26 px
+  fontWeight: 400,      // 300..700
   lineHeight: 1.85,     // 1.4..2.4
   paraSpacing: 0.95,    // 0.3..2.0 em
   pagePaddingX: 16,     // 4..48 px
@@ -737,6 +742,88 @@ export async function saveReaderBgImage(state, dataUrl) {
   } catch (e) {
     console.warn('[ST Vault] IndexedDB saveReaderBgImage error:', e);
   }
+}
+
+export async function listCustomFonts() {
+  try {
+    const db = await openIdb();
+    const list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(CUSTOM_FONTS_META_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (Array.isArray(list)) {
+      return list.filter(item => item && typeof item.id === 'string' && typeof item.name === 'string');
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB listCustomFonts error:', e);
+  }
+  return [];
+}
+
+export async function saveCustomFont({ name, format = '', mime = '', buffer }) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) {
+    throw new Error('字体文件内容为空或无效');
+  }
+  const cleanName = String(name || '自定义字体').trim().slice(0, 64) || '自定义字体';
+  const id = genId('font');
+  const meta = {
+    id,
+    name: cleanName,
+    format: String(format || '').toLowerCase(),
+    mime: String(mime || 'font/ttf'),
+    size: buffer.byteLength,
+    createdAt: Date.now(),
+  };
+
+  const db = await openIdb();
+  const currentList = await listCustomFonts();
+  const nextList = [...currentList, meta];
+
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.put(buffer, CUSTOM_FONT_DATA_PREFIX + id);
+    store.put(nextList, CUSTOM_FONTS_META_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('保存字体到 IndexedDB 失败'));
+  });
+  return meta;
+}
+
+export async function loadCustomFontBuffer(id) {
+  if (!id) return null;
+  try {
+    const db = await openIdb();
+    const data = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(CUSTOM_FONT_DATA_PREFIX + id);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (data instanceof ArrayBuffer) return data;
+    if (data instanceof Blob) return await data.arrayBuffer();
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB loadCustomFontBuffer error:', e);
+  }
+  return null;
+}
+
+export async function deleteCustomFont(id) {
+  if (!id) return [];
+  const db = await openIdb();
+  const currentList = await listCustomFonts();
+  const nextList = currentList.filter(item => item.id !== id);
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.delete(CUSTOM_FONT_DATA_PREFIX + id);
+    store.put(nextList, CUSTOM_FONTS_META_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('删除字体失败'));
+  });
+  return nextList;
 }
 
 export async function loadVaultState() {

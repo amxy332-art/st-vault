@@ -770,7 +770,7 @@ body.immersive-reading .floor-card:hover .floor-controls {
   box-shadow: var(--shadow-md);
   opacity: 0.48;
   cursor: pointer;
-  transition: opacity 0.18s ease, transform 0.15s ease;
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
 .immersive-exit-fab:hover,
@@ -783,6 +783,14 @@ body.immersive-reading .immersive-exit-fab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+body.immersive-reading.immersive-chrome-hidden .immersive-exit-fab,
+body.immersive-reading.immersive-chrome-hidden .floor-jumper-widget,
+body.immersive-reading.immersive-chrome-hidden .reader-topbar {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateY(10px);
 }
 
 /* Buttons */
@@ -890,8 +898,10 @@ body.immersive-reading .immersive-exit-fab {
   background-position: center center;
   background-repeat: no-repeat;
   background-size: cover;
+  transform: translateZ(0);
   transform-origin: center center;
-  will-change: transform, filter;
+  backface-visibility: hidden;
+  will-change: filter, transform;
 }
 
 /* Subtle organic paper-grain texture when paperTexture is enabled and no custom wallpaper image is active */
@@ -1502,6 +1512,7 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
 body.immersive-reading .floor-jumper-widget {
@@ -1962,7 +1973,10 @@ body.immersive-reading .floor-jumper-widget {
   background-position: center center;
   background-repeat: no-repeat;
   background-size: cover;
+  transform: translateZ(0);
   transform-origin: center center;
+  backface-visibility: hidden;
+  will-change: filter, transform;
 }
 
 body.reader-paper-texture:not(.reader-has-bg-image) .appearance-preview-bg {
@@ -1978,6 +1992,7 @@ body.reader-paper-texture:not(.reader-has-bg-image) .appearance-preview-bg {
   position: relative;
   z-index: 1;
   padding: 14px var(--reader-page-px, 16px);
+  font-weight: var(--reader-font-weight, 400);
 }
 
 .appearance-preview-card p {
@@ -1989,8 +2004,123 @@ body.reader-paper-texture:not(.reader-has-bg-image) .appearance-preview-bg {
 }
 
 .appearance-preview-card .pv-quote {
-  color: var(--reader-quote-color);
+  color: var(--reader-dialogue-color, inherit);
+}
+
+/* Custom Font Manager */
+.appearance-font-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.appearance-font-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.appearance-font-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.appearance-font-item.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-elevated));
+}
+
+.appearance-font-item-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.appearance-font-item-name {
+  font-size: 13px;
   font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.appearance-font-item-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.appearance-font-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.appearance-font-badge {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+
+/* Stacked Confirm Overlay (for secondary confirmation inside an open modal) */
+.stacked-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(8, 10, 14, 0.56);
+  backdrop-filter: blur(2px);
+}
+
+.stacked-confirm-dialog {
+  width: 100%;
+  max-width: 380px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg, 0 18px 42px rgba(0, 0, 0, 0.42));
+  overflow: hidden;
+}
+
+.stacked-confirm-header {
+  padding: 13px 16px 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stacked-confirm-body {
+  padding: 4px 16px 14px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.stacked-confirm-footer {
+  padding: 10px 16px 14px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 1px solid var(--border);
 }
 
 @media (max-width: 600px) {

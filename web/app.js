@@ -7,6 +7,7 @@ import {
   normalizeImportedRegexRules,
   renderFloorMarkup,
   mountShadowFloor,
+  applyDialogueQuoteColoring,
 } from './engine.js';
 import { SANDBOX_SAMPLE_TEXT } from './presets.js';
 import {
@@ -15,6 +16,10 @@ import {
   loadVaultState,
   saveVaultState,
   saveReaderBgImage,
+  listCustomFonts,
+  saveCustomFont,
+  loadCustomFontBuffer,
+  deleteCustomFont,
   downloadTextFile,
   shareBlobViaSystemSheet,
   parseArchiveFromContent,
@@ -95,6 +100,75 @@ const FONT_FAMILY_MAP = {
   system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
 };
 
+const FONT_WEIGHT_LABELS = {
+  300: '细体',
+  400: '常规',
+  500: '中等',
+  600: '中粗',
+  700: '粗体',
+};
+
+let customFontsMeta = [];
+const loadedCustomFontFamilies = new Map(); // fontId -> css font-family name
+let lastAppliedDialogueEnabled = null;
+
+function formatFontWeightLabel(weight) {
+  const w = Number(weight) || 400;
+  return `${w} ${FONT_WEIGHT_LABELS[w] || '常规'}`;
+}
+
+function formatBytesLabel(bytes) {
+  const b = Number(bytes) || 0;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${Math.max(1, Math.round(b / 1024))} KB`;
+  return `${b} B`;
+}
+
+function getSafeCssFontFamilyName(fontId) {
+  return `STVaultCustomFont_${String(fontId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+}
+
+async function ensureCustomFontLoaded(fontId, bufferOverride = null) {
+  if (!fontId) return null;
+  if (loadedCustomFontFamilies.has(fontId)) {
+    return loadedCustomFontFamilies.get(fontId);
+  }
+  const buffer = bufferOverride || (await loadCustomFontBuffer(fontId));
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) {
+    return null;
+  }
+  const familyName = getSafeCssFontFamilyName(fontId);
+  if (typeof FontFace !== 'function' || !document.fonts) {
+    return null;
+  }
+  const face = new FontFace(familyName, buffer.slice(0));
+  await face.load();
+  document.fonts.add(face);
+  loadedCustomFontFamilies.set(fontId, familyName);
+  return familyName;
+}
+
+function resolveFontFamilyStack(fontFamily) {
+  if (typeof fontFamily === 'string' && fontFamily.startsWith('custom:')) {
+    const id = fontFamily.slice('custom:'.length);
+    const loadedName = loadedCustomFontFamilies.get(id);
+    if (loadedName) {
+      return `"${loadedName}", ${FONT_FAMILY_MAP.serif}`;
+    }
+    return FONT_FAMILY_MAP.serif;
+  }
+  return FONT_FAMILY_MAP[fontFamily] || FONT_FAMILY_MAP.serif;
+}
+
+function syncAllFloorDialogueColors(enabled) {
+  const stream = $('reader-stream');
+  if (!stream) return;
+  const hosts = stream.querySelectorAll('.floor-shadow-host');
+  hosts.forEach(hostEl => {
+    applyDialogueQuoteColoring(hostEl, Boolean(enabled));
+  });
+}
+
 function getReaderStyle() {
   const raw = state?.settings?.readerStyle || {};
   const merged = Object.assign({}, DEFAULT_READER_STYLE, raw);
@@ -110,11 +184,13 @@ function syncIndependentBgLayer(layerEl, { bgImage, bgBrightness, bgBlur }) {
   if (hasImg) {
     layerEl.style.backgroundImage = `url("${bgImage}")`;
     layerEl.style.filter = `brightness(${(bgBrightness / 100).toFixed(3)}) blur(${bgBlur}px)`;
-    layerEl.style.transform = bgBlur > 0 ? `scale(${(1 + bgBlur * 0.0045).toFixed(4)})` : 'none';
+    layerEl.style.transform = bgBlur > 0
+      ? `translateZ(0) scale(${(1 + bgBlur * 0.0045).toFixed(4)})`
+      : 'translateZ(0)';
   } else {
     layerEl.style.backgroundImage = '';
     layerEl.style.filter = bgBrightness !== 100 ? `brightness(${(bgBrightness / 100).toFixed(3)})` : 'none';
-    layerEl.style.transform = 'none';
+    layerEl.style.transform = 'translateZ(0)';
   }
 }
 
@@ -180,22 +256,30 @@ function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined
   const root = document.documentElement.style;
   const rawPad = Number(rs.pagePaddingX);
   const fontSize = Math.min(26, Math.max(12, Number(rs.fontSize) || 16));
+  const rawWeight = Number(rs.fontWeight);
+  const fontWeight = Math.min(700, Math.max(300, Math.round((Number.isFinite(rawWeight) ? rawWeight : 400) / 100) * 100));
   const lineHeight = Math.min(2.4, Math.max(1.4, Number(rs.lineHeight) || 1.85));
   const paraSpacing = Math.min(2.0, Math.max(0.3, Number(rs.paraSpacing) || 0.95));
   const pagePaddingX = Math.min(48, Math.max(4, Number.isFinite(rawPad) ? rawPad : 16));
   const bgBrightness = Math.min(150, Math.max(20, Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100));
   const bgBlur = Math.min(20, Math.max(0, Number.isFinite(Number(rs.bgBlur)) ? Number(rs.bgBlur) : 0));
-  const fontStack = FONT_FAMILY_MAP[rs.fontFamily] || FONT_FAMILY_MAP.serif;
+  const fontStack = resolveFontFamilyStack(rs.fontFamily);
+  const dialogueOn = Boolean(rs.dialogueColorEnabled);
+  const isLightTheme = state?.settings?.theme === 'light';
+  const defaultDialogueColor = isLightTheme ? '#9c3d38' : '#e09a8a';
 
   rs.fontSize = fontSize;
+  rs.fontWeight = fontWeight;
   rs.lineHeight = lineHeight;
   rs.paraSpacing = paraSpacing;
   rs.pagePaddingX = pagePaddingX;
   rs.bgBrightness = bgBrightness;
   rs.bgBlur = bgBlur;
+  rs.dialogueColorEnabled = dialogueOn;
 
   root.setProperty('--reader-font-family', fontStack);
   root.setProperty('--reader-font-size', `${fontSize}px`);
+  root.setProperty('--reader-font-weight', String(fontWeight));
   root.setProperty('--reader-line-height', String(lineHeight));
   root.setProperty('--reader-para-gap', `${paraSpacing}em`);
   root.setProperty('--reader-page-px', `${pagePaddingX}px`);
@@ -209,8 +293,20 @@ function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined
   if (rs.quoteColor) root.setProperty('--reader-quote-custom', rs.quoteColor);
   else root.removeProperty('--reader-quote-custom');
 
+  if (dialogueOn) {
+    root.setProperty('--reader-dialogue-color', rs.dialogueColor || rs.quoteColor || defaultDialogueColor);
+  } else {
+    root.removeProperty('--reader-dialogue-color');
+  }
+
   document.body.classList.toggle('reader-paper-texture', Boolean(rs.paperTexture));
   document.body.classList.toggle('reader-has-bg-image', rs.hasBgImage);
+  document.body.classList.toggle('reader-dialogue-color-on', dialogueOn);
+
+  if (lastAppliedDialogueEnabled !== dialogueOn) {
+    lastAppliedDialogueEnabled = dialogueOn;
+    syncAllFloorDialogueColors(dialogueOn);
+  }
 
   // Apply brightness & blur ONLY to independent background layers (never foreground text!)
   syncIndependentBgLayer($('reader-bg-layer'), { bgImage, bgBrightness, bgBlur });
@@ -252,7 +348,7 @@ async function readAndOptimizeBgImage(file) {
       el.src = rawDataUrl;
     });
 
-    const maxEdge = 1920;
+    const maxEdge = 2160;
     const w = img.naturalWidth || img.width || 0;
     const h = img.naturalHeight || img.height || 0;
     if (!w || !h || (Math.max(w, h) <= maxEdge && file.size <= 900 * 1024)) {
@@ -395,24 +491,29 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>引号对话高亮色</span>
-            <button type="button" class="btn btn-sm" id="ap-quote-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+            <span>对话 / 引号独立色号</span>
+            <button type="button" class="btn btn-sm" id="ap-dialogue-reset" style="padding:2px 6px; font-size:11px;">跟随默认</button>
           </div>
+          <label style="display:flex; align-items:center; gap:7px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-bottom:4px;">
+            <input type="checkbox" id="ap-dialogue-enabled" ${draft.dialogueColorEnabled ? 'checked' : ''} />
+            <span>仅着色中文引号 “…”「…」『…』</span>
+          </label>
           <div class="appearance-color-row">
-            <input type="color" id="ap-quote-color" class="appearance-color-input" value="${escapeHtml(draft.quoteColor || defQuote)}" />
-            <span class="appearance-val" id="ap-quote-val">${draft.quoteColor ? escapeHtml(draft.quoteColor) : '暗绯红 / 砖红默认'}</span>
+            <input type="color" id="ap-dialogue-color" class="appearance-color-input" value="${escapeHtml(draft.dialogueColor || draft.quoteColor || defQuote)}" />
+            <input type="text" id="ap-dialogue-hex" class="appearance-hex-input" maxlength="7" value="${escapeHtml((draft.dialogueColor || draft.quoteColor || defQuote).toUpperCase())}" placeholder="#9C3D38" aria-label="对话色号 Hex" />
+            <span class="appearance-val" id="ap-dialogue-val">${draft.dialogueColorEnabled ? '已启用' : '已关闭'}</span>
           </div>
         </div>
 
-        <div class="appearance-item">
+        <div class="appearance-item full">
           <div class="appearance-label-row">
-            <span>正文字体族</span>
+            <span>阅读字体（内置 + 本地导入，存 IndexedDB）</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <input type="file" id="ap-font-file-input" accept=".ttf,.otf,.woff2,.woff,font/*,*/*" style="display:none;" />
+              <button type="button" class="btn btn-sm btn-primary" id="ap-btn-import-font">导入字体</button>
+            </div>
           </div>
-          <select id="ap-font-family" class="select-field" style="padding:6px 8px; font-size:12.5px;">
-            <option value="serif" ${draft.fontFamily === 'serif' ? 'selected' : ''}>纸质书衬线体 (Serif)</option>
-            <option value="sans" ${draft.fontFamily === 'sans' ? 'selected' : ''}>现代无衬线体 (Sans)</option>
-            <option value="system" ${draft.fontFamily === 'system' ? 'selected' : ''}>系统默认字体 (System)</option>
-          </select>
+          <div class="appearance-font-list" id="ap-font-list"></div>
         </div>
 
         <div class="appearance-item">
@@ -425,7 +526,7 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>行高 (Line Height)</span>
+            <span>行距 (Line Height)</span>
             <span class="appearance-val" id="ap-lh-val">${Number(draft.lineHeight).toFixed(2)}</span>
           </div>
           <input type="range" id="ap-line-height" class="appearance-range" min="1.4" max="2.4" step="0.05" value="${draft.lineHeight}" />
@@ -433,7 +534,7 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>段落间距</span>
+            <span>段间距</span>
             <span class="appearance-val" id="ap-para-val">${Number(draft.paraSpacing).toFixed(2)}em</span>
           </div>
           <input type="range" id="ap-para-spacing" class="appearance-range" min="0.3" max="2.0" step="0.05" value="${draft.paraSpacing}" />
@@ -441,10 +542,18 @@ function openReaderAppearanceModal() {
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>正文左右内边距</span>
+            <span>左右内边距</span>
             <span class="appearance-val" id="ap-pad-val">${draft.pagePaddingX}px</span>
           </div>
           <input type="range" id="ap-page-pad" class="appearance-range" min="4" max="48" step="2" value="${draft.pagePaddingX}" />
+        </div>
+
+        <div class="appearance-item full">
+          <div class="appearance-label-row">
+            <span>字重 (Font Weight)</span>
+            <span class="appearance-val" id="ap-weight-val">${formatFontWeightLabel(draft.fontWeight)}</span>
+          </div>
+          <input type="range" id="ap-font-weight" class="appearance-range" min="300" max="700" step="100" value="${Number(draft.fontWeight) || 400}" />
         </div>
       </div>
 
@@ -677,20 +786,173 @@ function openReaderAppearanceModal() {
     renderArchiveList();
   });
 
-  $('ap-quote-color').addEventListener('input', (e) => {
-    draft.quoteColor = e.target.value;
-    $('ap-quote-val').textContent = draft.quoteColor;
-    syncLive();
-  });
-  $('ap-quote-reset').addEventListener('click', () => {
-    draft.quoteColor = '';
-    $('ap-quote-color').value = defQuote;
-    $('ap-quote-val').textContent = '暗绯红 / 砖红默认';
-    syncLive();
+  const renderFontManagerList = () => {
+    const listEl = $('ap-font-list');
+    if (!listEl) return;
+    const builtins = [
+      { key: 'serif', name: '纸质书衬线体 (Serif)', meta: '内置 · 默认', custom: false },
+      { key: 'sans', name: '现代无衬线体 (Sans)', meta: '内置', custom: false },
+      { key: 'system', name: '系统默认字体 (System)', meta: '内置', custom: false },
+    ];
+    const customItems = (customFontsMeta || []).map(f => ({
+      key: `custom:${f.id}`,
+      id: f.id,
+      name: f.name,
+      meta: `本地字体 · ${(f.format || 'font').toUpperCase()} · ${formatBytesLabel(f.size)}`,
+      custom: true,
+    }));
+    const allItems = [...builtins, ...customItems];
+
+    listEl.innerHTML = allItems.map(item => {
+      const isActive = draft.fontFamily === item.key;
+      return `
+        <div class="appearance-font-item ${isActive ? 'active' : ''}" data-font-key="${escapeHtml(item.key)}">
+          <div class="appearance-font-item-main">
+            <div class="appearance-font-item-name">${escapeHtml(item.name)}</div>
+            <div class="appearance-font-item-meta">${escapeHtml(item.meta)}</div>
+          </div>
+          <div class="appearance-font-item-actions">
+            ${isActive ? '<span class="appearance-font-badge">当前</span>' : ''}
+            ${item.custom ? `<button type="button" class="btn btn-sm btn-danger" data-del-font-id="${escapeHtml(item.id)}" style="padding:3px 8px; font-size:11.5px;">删除</button>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('.appearance-font-item').forEach(row => {
+      row.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-del-font-id]')) return;
+        const key = row.dataset.fontKey;
+        if (!key) return;
+        if (key.startsWith('custom:')) {
+          const id = key.slice('custom:'.length);
+          try {
+            const loaded = await ensureCustomFontLoaded(id);
+            if (!loaded) {
+              showToast('字体数据缺失或加载失败，已回退默认字体');
+              return;
+            }
+          } catch (err) {
+            showToast('字体加载失败: ' + (err?.message || err));
+            return;
+          }
+        }
+        draft.fontFamily = key;
+        renderFontManagerList();
+        syncLive();
+      });
+    });
+
+    listEl.querySelectorAll('[data-del-font-id]').forEach(delBtn => {
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const fontId = delBtn.dataset.delFontId;
+        const target = customFontsMeta.find(f => f.id === fontId);
+        if (!target) return;
+        openStackedConfirmDialog({
+          title: '确认删除导入字体？',
+          message: `确定要删除字体「${target.name}」吗？${draft.fontFamily === `custom:${fontId}` ? '删除后将自动平滑回退到默认字体（纸质书衬线体）。' : ''}`,
+          confirmLabel: '确认删除',
+          onConfirm: async () => {
+            customFontsMeta = await deleteCustomFont(fontId);
+            loadedCustomFontFamilies.delete(fontId);
+            const wasDraftActive = draft.fontFamily === `custom:${fontId}`;
+            const wasSavedActive = state?.settings?.readerStyle?.fontFamily === `custom:${fontId}`;
+            if (wasDraftActive) {
+              draft.fontFamily = 'serif';
+            }
+            if (wasSavedActive) {
+              state.settings.readerStyle.fontFamily = 'serif';
+              initial.fontFamily = 'serif';
+              await saveVaultState(state);
+            }
+            renderFontManagerList();
+            syncLive();
+            showToast(wasDraftActive || wasSavedActive ? `已删除「${target.name}」，已回退到默认字体` : `已删除字体「${target.name}」`);
+          },
+        });
+      });
+    });
+  };
+
+  renderFontManagerList();
+
+  $('ap-btn-import-font').addEventListener('click', () => $('ap-font-file-input').click());
+  $('ap-font-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const extMatch = String(file.name || '').match(/\.(ttf|otf|woff2|woff)$/i);
+    const format = extMatch ? extMatch[1].toLowerCase() : 'ttf';
+    const baseName = String(file.name || '自定义字体').replace(/\.(ttf|otf|woff2|woff)$/i, '').trim() || '自定义字体';
+    try {
+      const buffer = await file.arrayBuffer();
+      if (!buffer || buffer.byteLength === 0) {
+        throw new Error('所选字体文件为空');
+      }
+      // Verify browser can parse & load the font before persisting
+      const tempFamily = `STVaultFontProbe_${Date.now()}`;
+      const probeFace = new FontFace(tempFamily, buffer.slice(0));
+      await probeFace.load();
+
+      const meta = await saveCustomFont({
+        name: baseName,
+        format,
+        mime: file.type || `font/${format}`,
+        buffer,
+      });
+      // Register final face name immediately
+      const realFamily = getSafeCssFontFamilyName(meta.id);
+      const realFace = new FontFace(realFamily, buffer.slice(0));
+      await realFace.load();
+      document.fonts.add(realFace);
+      loadedCustomFontFamilies.set(meta.id, realFamily);
+
+      customFontsMeta = [...customFontsMeta, meta];
+      draft.fontFamily = `custom:${meta.id}`;
+      renderFontManagerList();
+      syncLive();
+      showToast(`已导入并应用字体「${meta.name}」，点击「保存外观设置」持久化选择`);
+    } catch (err) {
+      console.error('[ST Vault] Font import failed:', err);
+      showToast('字体导入失败，请确认文件为有效的 TTF/OTF/WOFF/WOFF2 字体');
+    }
   });
 
-  $('ap-font-family').addEventListener('change', (e) => {
-    draft.fontFamily = e.target.value;
+  $('ap-dialogue-enabled').addEventListener('change', (e) => {
+    draft.dialogueColorEnabled = e.target.checked;
+    $('ap-dialogue-val').textContent = draft.dialogueColorEnabled ? '已启用' : '已关闭';
+    syncLive();
+  });
+  $('ap-dialogue-color').addEventListener('input', (e) => {
+    draft.dialogueColor = e.target.value;
+    draft.dialogueColorEnabled = true;
+    $('ap-dialogue-enabled').checked = true;
+    $('ap-dialogue-hex').value = draft.dialogueColor.toUpperCase();
+    $('ap-dialogue-hex').classList.remove('invalid');
+    $('ap-dialogue-val').textContent = '已启用';
+    syncLive();
+  });
+  $('ap-dialogue-hex').addEventListener('input', (e) => {
+    const norm = normalizeHexColor(e.target.value);
+    if (norm) {
+      e.target.classList.remove('invalid');
+      draft.dialogueColor = norm;
+      draft.dialogueColorEnabled = true;
+      $('ap-dialogue-enabled').checked = true;
+      $('ap-dialogue-color').value = norm;
+      $('ap-dialogue-val').textContent = '已启用';
+      syncLive();
+    } else {
+      e.target.classList.toggle('invalid', e.target.value.trim().length > 0);
+    }
+  });
+  $('ap-dialogue-reset').addEventListener('click', () => {
+    draft.dialogueColor = '';
+    $('ap-dialogue-color').value = draft.quoteColor || defQuote;
+    $('ap-dialogue-hex').value = (draft.quoteColor || defQuote).toUpperCase();
+    $('ap-dialogue-hex').classList.remove('invalid');
+    $('ap-dialogue-val').textContent = draft.dialogueColorEnabled ? '已启用' : '已关闭';
     syncLive();
   });
 
@@ -717,11 +979,53 @@ function openReaderAppearanceModal() {
     $('ap-pad-val').textContent = `${draft.pagePaddingX}px`;
     syncLive();
   });
+
+  $('ap-font-weight').addEventListener('input', (e) => {
+    draft.fontWeight = Number(e.target.value);
+    $('ap-weight-val').textContent = formatFontWeightLabel(draft.fontWeight);
+    syncLive();
+  });
 }
 
 function setImmersiveMode(active) {
-  document.body.classList.toggle('immersive-reading', Boolean(active));
+  const on = Boolean(active);
+  document.body.classList.toggle('immersive-reading', on);
+  if (!on) {
+    document.body.classList.remove('immersive-chrome-hidden');
+  } else {
+    document.body.classList.remove('immersive-chrome-hidden');
+  }
   syncNativeSystemBarAppearance();
+}
+
+function openStackedConfirmDialog({ title = '确认操作', message = '', confirmLabel = '确认', cancelLabel = '取消', onConfirm }) {
+  const existing = document.getElementById('stacked-confirm-backdrop');
+  if (existing) existing.remove();
+
+  const backdrop = document.createElement('div');
+  backdrop.id = 'stacked-confirm-backdrop';
+  backdrop.className = 'stacked-confirm-backdrop';
+  backdrop.innerHTML = `
+    <div class="stacked-confirm-dialog" role="alertdialog" aria-modal="true">
+      <div class="stacked-confirm-header">${escapeHtml(title)}</div>
+      <div class="stacked-confirm-body">${escapeHtml(message)}</div>
+      <div class="stacked-confirm-footer">
+        <button type="button" class="btn" data-sc-act="cancel">${escapeHtml(cancelLabel)}</button>
+        <button type="button" class="btn btn-danger" data-sc-act="confirm">${escapeHtml(confirmLabel)}</button>
+      </div>
+    </div>
+  `;
+
+  const close = () => backdrop.remove();
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  backdrop.querySelector('[data-sc-act="cancel"]').addEventListener('click', close);
+  backdrop.querySelector('[data-sc-act="confirm"]').addEventListener('click', async () => {
+    close();
+    if (typeof onConfirm === 'function') await onConfirm();
+  });
+  document.body.appendChild(backdrop);
 }
 
 function escapeHtml(str) {
@@ -1515,6 +1819,7 @@ function renderReader() {
       globalCss,
       archiveCss,
       highlightQuery: activeHighlight,
+      dialogueColorEnabled: Boolean(getReaderStyle().dialogueColorEnabled),
     });
     if (Array.isArray(marks) && marks.length > 0) {
       inPageMatchMarks.push(...marks);
@@ -3247,6 +3552,20 @@ window.__onNativeStArchivePush = async (rawJsonStr) => {
 /* -------------------- Event Bindings -------------------- */
 async function initApp() {
   state = await loadVaultState();
+  customFontsMeta = await listCustomFonts();
+  const activeFamily = state?.settings?.readerStyle?.fontFamily;
+  if (typeof activeFamily === 'string' && activeFamily.startsWith('custom:')) {
+    const activeFontId = activeFamily.slice('custom:'.length);
+    try {
+      const loaded = await ensureCustomFontLoaded(activeFontId);
+      if (!loaded) {
+        state.settings.readerStyle.fontFamily = 'serif';
+      }
+    } catch (e) {
+      console.warn('[ST Vault] Failed to restore custom font:', e);
+      state.settings.readerStyle.fontFamily = 'serif';
+    }
+  }
   currentArchiveId = state.archives[0]?.id || null;
 
   applyAppTheme(state.settings.theme);
@@ -3305,12 +3624,89 @@ async function initApp() {
   // Fullscreen Immersive Reading Mode
   $('btn-enter-immersive').addEventListener('click', () => {
     setImmersiveMode(true);
-    showToast('已进入全屏沉浸阅读，点右下角胶囊可退出');
+    showToast('已进入全屏沉浸阅读，轻点正文中部可隐藏/呼出角标与按钮');
   });
 
   $('btn-exit-immersive').addEventListener('click', () => {
     setImmersiveMode(false);
   });
+
+  // True immersive chrome toggle: tap middle of prose card (ignore buttons/links/selection/empty space)
+  let immTapDown = null;
+  const readerScrollEl = $('reader-scroll');
+  if (readerScrollEl) {
+    readerScrollEl.addEventListener('pointerdown', (e) => {
+      if (!document.body.classList.contains('immersive-reading')) {
+        immTapDown = null;
+        return;
+      }
+      if (e.button !== undefined && e.button !== 0) {
+        immTapDown = null;
+        return;
+      }
+      immTapDown = { x: e.clientX, y: e.clientY, t: Date.now() };
+    }, { passive: true });
+
+    readerScrollEl.addEventListener('pointerup', (e) => {
+      if (!immTapDown || !document.body.classList.contains('immersive-reading')) {
+        immTapDown = null;
+        return;
+      }
+      const dx = Math.abs(e.clientX - immTapDown.x);
+      const dy = Math.abs(e.clientY - immTapDown.y);
+      const dt = Date.now() - immTapDown.t;
+      immTapDown = null;
+      if (dx > 12 || dy > 12 || dt > 380) return;
+
+      // Skip if user has active text selection
+      const sel = window.getSelection ? String(window.getSelection() || '').trim() : '';
+      if (sel.length > 0) return;
+
+      // Require tap inside the middle zone of the viewport
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      if (e.clientY < vh * 0.2 || e.clientY > vh * 0.8) return;
+      if (e.clientX < vw * 0.12 || e.clientX > vw * 0.88) return;
+
+      // Inspect full composedPath (including inside Shadow DOM!)
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      let insideFloorCard = false;
+      for (const node of path) {
+        if (!node || node.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = node.tagName;
+        if (
+          tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' ||
+          tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO' ||
+          tag === 'AUDIO'
+        ) {
+          return;
+        }
+        if (node.getAttribute && (node.getAttribute('role') === 'button' || node.hasAttribute('data-act'))) {
+          return;
+        }
+        if (node.classList) {
+          if (
+            node.classList.contains('floor-controls') ||
+            node.classList.contains('swipe-nav') ||
+            node.classList.contains('floor-jumper-widget') ||
+            node.classList.contains('immersive-exit-fab')
+          ) {
+            return;
+          }
+          if (node.classList.contains('floor-card')) {
+            insideFloorCard = true;
+          }
+        }
+      }
+      if (!insideFloorCard) return;
+
+      const hidden = document.body.classList.toggle('immersive-chrome-hidden');
+      if (hidden) {
+        const widget = $('floor-jumper-widget');
+        if (widget) widget.classList.remove('expanded');
+      }
+    });
+  }
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && document.body.classList.contains('immersive-reading')) {
