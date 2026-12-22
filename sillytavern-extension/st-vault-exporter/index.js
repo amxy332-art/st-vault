@@ -1,22 +1,28 @@
 /* ==========================================================================
-   SillyTavern Third-Party Extension: ST Vault Exporter v2.0.0 (酒馆归档箱联动)
+   SillyTavern Third-Party Extension: ST Vault Exporter v2.1.0 (酒馆归档箱联动)
    放入路径: SillyTavern/public/scripts/extensions/third-party/st-vault-exporter/
    升级特性:
    1. 严格仅抓取当前角色卡局部正则 (charObj.data.extensions.regex_scripts)，
       彻底过滤酒馆全局正则与预设正则，并在保存弹窗中支持核对与勾选。
-   2. 可拖动悬浮球（扩展设置提供显示开关，自动记忆位置），点击唤起可视化选楼保存面板。
-   3. 保存面板展示楼层号、发言人与摘要，默认自动选中最新一层；支持保存前命名、选分组。
-   4. 输出 PLAN.md 定义的 v2 协议 JSON；推送/导出均给出明确 Toast 结果与失败原因反馈。
+   2. 磨砂半透明贴边吸附小尺寸悬浮书签按钮（静置降低透明度，不遮挡阅读），
+      并支持日间纸质风 / 夜间低眩光风 / 跟随酒馆主题三态切换与高对比度输入框。
+   3. 完整读取 SillyTavern 全量 ctx.chat 数组，支持分页加载更早楼层与楼层号直达跳转。
+   4. 记录名称输入框默认留空（默认名称仅作 placeholder 提示），留空保存时自动回退。
    ========================================================================== */
 
 (() => {
   const EXT_KEY = 'st_vault_exporter';
+  const FLOOR_PAGE_SIZE = 80;
+  const BALL_SIZE = 36;
+  const EDGE_MARGIN = 4;
+
   const DEFAULT_SETTINGS = {
     endpoint: 'http://127.0.0.1:9527',
     defaultGroup: '',
     recentGroups: [],
     showFloatingBall: true,
-    floatPos: null, // { left, top }
+    floatPos: null, // { edge: 'left'|'right', top: number } (also compatible with legacy { left, top })
+    panelTheme: 'auto', // 'light' | 'dark' | 'auto'
     includeRegexSnapshot: true,
     includeAvatarThumb: true,
     deleteAfterPush: false,
@@ -55,6 +61,52 @@
       .replace(/"/g, '&quot;');
   }
 
+  /* -------------------- 3-State Theme Engine -------------------- */
+  function detectSillyTavernTone() {
+    try {
+      const textCol = getComputedStyle(document.body).color || '';
+      const m = textCol.match(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/);
+      if (m) {
+        const lum = (0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])) / 255;
+        // Dark body text => light SillyTavern theme; light body text => dark theme
+        return lum < 0.5 ? 'light' : 'dark';
+      }
+    } catch (_) {}
+    return 'dark';
+  }
+
+  function applyThemeToElement(el) {
+    if (!el) return;
+    const cfg = getSettings();
+    const mode = ['light', 'dark', 'auto'].includes(cfg.panelTheme) ? cfg.panelTheme : 'auto';
+    el.setAttribute('data-stv-theme', mode);
+    if (mode === 'auto') {
+      el.setAttribute('data-stv-auto-tone', detectSillyTavernTone());
+    } else {
+      el.removeAttribute('data-stv-auto-tone');
+    }
+  }
+
+  function syncAllThemes() {
+    applyThemeToElement(document.getElementById('stv-float-ball'));
+    applyThemeToElement(document.getElementById('stv-modal-backdrop'));
+    applyThemeToElement(document.getElementById('stv-toast-box'));
+
+    const cfg = getSettings();
+    const mode = ['light', 'dark', 'auto'].includes(cfg.panelTheme) ? cfg.panelTheme : 'auto';
+    const sel = document.getElementById('stv_panel_theme');
+    if (sel && sel.value !== mode) sel.value = mode;
+    document.querySelectorAll('#stv-modal-backdrop .stv-theme-opt').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.themeMode === mode);
+    });
+  }
+
+  function setPanelTheme(mode) {
+    const valid = ['light', 'dark', 'auto'].includes(mode) ? mode : 'auto';
+    saveSettings({ panelTheme: valid });
+    syncAllThemes();
+  }
+
   /**
    * Explicit feedback notification: triggers both SillyTavern toastr AND a self-hosted
    * top Toast banner so success/failure messages are always clearly visible on mobile & desktop.
@@ -70,6 +122,7 @@
       box.id = 'stv-toast-box';
       document.body.appendChild(box);
     }
+    applyThemeToElement(box);
 
     const prefix = type === 'success' ? '✅ ' : type === 'error' ? '❌ ' : type === 'warning' ? '⚠️ ' : 'ℹ️ ';
     const item = document.createElement('div');
@@ -148,7 +201,7 @@
       .replace(/\s+/g, ' ')
       .trim();
     if (!clean) return '（空消息）';
-    return clean.length > 52 ? clean.slice(0, 52) + '…' : clean;
+    return clean.length > 56 ? clean.slice(0, 56) + '…' : clean;
   }
 
   function rememberRecentGroup(groupName) {
@@ -165,6 +218,7 @@
   async function buildV2ArchivePackage({
     ctx,
     customTitle,
+    fallbackTitle,
     targetCharName,
     targetGroup,
     selectedFloorIndices, // 0-based ascending array
@@ -190,6 +244,7 @@
     const selectedFloors = sortedZeroBased.map(i => i + 1); // 1-based ascending
     const dateTag = new Date().toLocaleDateString('zh-CN');
     const title = String(customTitle || '').trim()
+      || String(fallbackTitle || '').trim()
       || `${charName} · 已选 ${selectedFloors.length} 楼 (${dateTag})`;
 
     const charAvatar = cfg.includeAvatarThumb ? await captureCharacterAvatarThumb() : '';
@@ -251,7 +306,6 @@
     const ok = window.confirm(`已成功送入归档箱！是否从当前酒馆对话中移除已勾选的这 ${sortedZeroBased.length} 层楼？`);
     if (!ok) return;
 
-    // Remove in descending index order to avoid shifting indices
     for (let i = sortedZeroBased.length - 1; i >= 0; i--) {
       ctx.chat.splice(sortedZeroBased[i], 1);
     }
@@ -319,18 +373,20 @@
 
   function openArchiveModal() {
     const ctx = getCtx();
-    if (!ctx || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
+    // Always read the full in-memory ctx.chat array (never truncated DOM .mes nodes)
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    if (chat.length === 0) {
       notify('error', '当前没有打开的聊天记录，或对话为空');
       return;
     }
 
     const cfg = getSettings();
-    const chat = ctx.chat;
     const total = chat.length;
     const charName = ctx.name2 || 'Character';
     const userName = ctx.name1 || 'User';
     const capturedRegex = collectCharacterScopedRegexOnly(ctx);
     const defaultTitle = `${charName} · ${new Date().toLocaleDateString('zh-CN')}`;
+    const activeTheme = ['light', 'dark', 'auto'].includes(cfg.panelTheme) ? cfg.panelTheme : 'auto';
 
     let backdrop = document.getElementById('stv-modal-backdrop');
     if (!backdrop) {
@@ -341,33 +397,19 @@
         if (e.target === backdrop) closeArchiveModal();
       });
     }
+    applyThemeToElement(backdrop);
 
     // Default: auto-select ONLY the latest floor (total - 1)
     const selectedSet = new Set([total - 1]);
     const selectedRegexIdx = new Set(capturedRegex.map((_, i) => i));
 
+    // Lightweight pagination window: render latest FLOOR_PAGE_SIZE floors first,
+    // allow loading earlier batches or jumping directly to any floor #1..total.
+    let visibleStartIdx = Math.max(0, total - FLOOR_PAGE_SIZE);
+
     const recentGroupsHtml = (cfg.recentGroups || [])
       .map(g => `<option value="${escapeHtml(g)}"></option>`)
       .join('');
-
-    const floorsHtml = chat.map((m, idx) => {
-      const checked = selectedSet.has(idx);
-      const speaker = m.name || (m.is_user ? userName : charName);
-      const roleTag = m.is_user ? '用户' : 'AI';
-      return `
-        <label class="stv-floor-item ${checked ? 'checked' : ''}" data-floor-idx="${idx}">
-          <input type="checkbox" class="stv-floor-chk" data-idx="${idx}" ${checked ? 'checked' : ''} />
-          <div class="stv-floor-meta">
-            <div class="stv-floor-top">
-              <span class="stv-floor-num">#${idx + 1}</span>
-              <span>${escapeHtml(speaker)}</span>
-              <span class="stv-role-tag">${roleTag}</span>
-            </div>
-            <div class="stv-floor-snippet">${escapeHtml(makeFloorSnippet(m.mes))}</div>
-          </div>
-        </label>
-      `;
-    }).join('');
 
     const regexHtml = capturedRegex.length > 0
       ? capturedRegex.map((r, i) => `
@@ -376,19 +418,26 @@
             <span>${escapeHtml(r.scriptName)}</span>
           </label>
         `).join('')
-      : `<div style="color:#8f96a3; padding:2px 0;">当前角色卡未绑定启用的局部正则（已自动过滤全局与预设正则）</div>`;
+      : `<div class="stv-regex-empty">当前角色卡未绑定启用的局部正则（已自动过滤全局与预设正则）</div>`;
 
     backdrop.innerHTML = `
       <div class="stv-modal" role="dialog" aria-modal="true">
         <div class="stv-modal-header">
-          <h3>保存到酒馆归档箱 (ST Vault)</h3>
-          <button type="button" class="stv-close-btn" id="stv-m-close" aria-label="关闭">✕</button>
+          <h3>保存到酒馆归档箱</h3>
+          <div class="stv-header-right">
+            <div class="stv-theme-switch" role="group" aria-label="面板主题">
+              <button type="button" class="stv-theme-opt ${activeTheme === 'light' ? 'active' : ''}" data-theme-mode="light" title="日间纸质风">日间</button>
+              <button type="button" class="stv-theme-opt ${activeTheme === 'dark' ? 'active' : ''}" data-theme-mode="dark" title="夜间低眩光风">夜间</button>
+              <button type="button" class="stv-theme-opt ${activeTheme === 'auto' ? 'active' : ''}" data-theme-mode="auto" title="跟随酒馆当前主题">跟随酒馆</button>
+            </div>
+            <button type="button" class="stv-close-btn" id="stv-m-close" aria-label="关闭">✕</button>
+          </div>
         </div>
 
         <div class="stv-modal-body">
           <div class="stv-field">
-            <label for="stv-m-title">记录名称</label>
-            <input id="stv-m-title" class="stv-input" type="text" value="${escapeHtml(defaultTitle)}" placeholder="输入本次归档的记录名称" />
+            <label for="stv-m-title">记录名称（留空则自动使用默认名称）</label>
+            <input id="stv-m-title" class="stv-input" type="text" value="" placeholder="${escapeHtml(defaultTitle)}" autocomplete="off" />
           </div>
 
           <div class="stv-field-grid">
@@ -403,18 +452,25 @@
             </div>
           </div>
 
-          <!-- Visual Floor Picker -->
+          <!-- Full-Chat Visual Floor Picker -->
           <div class="stv-section-box">
             <div class="stv-section-bar">
               <span>选择楼层：<strong id="stv-m-count">已选 1 / 共 ${total} 楼</strong></span>
+              <div class="stv-jump-box">
+                <input id="stv-jump-input" class="stv-jump-input" type="number" min="1" max="${total}" placeholder="楼层 1-${total}" />
+                <button type="button" class="stv-pill-btn" id="stv-jump-btn">跳转</button>
+              </div>
+            </div>
+            <div class="stv-floor-tools">
               <div class="stv-quick-pills">
                 <button type="button" class="stv-pill-btn" id="stv-q-latest">仅最新楼</button>
                 <button type="button" class="stv-pill-btn" id="stv-q-last5">最近5楼</button>
-                <button type="button" class="stv-pill-btn" id="stv-q-all">全选</button>
+                <button type="button" class="stv-pill-btn" id="stv-q-all">全选 (${total})</button>
                 <button type="button" class="stv-pill-btn" id="stv-q-none">清空</button>
               </div>
+              <span style="font-size:11.5px; color:var(--stv-text-muted);" id="stv-range-hint"></span>
             </div>
-            <div class="stv-floor-list" id="stv-m-floor-list">${floorsHtml}</div>
+            <div class="stv-floor-list" id="stv-m-floor-list"></div>
           </div>
 
           <!-- Captured Character-Scoped Regex Summary & Checklist -->
@@ -443,11 +499,84 @@
     backdrop.classList.add('open');
 
     const floorListEl = backdrop.querySelector('#stv-m-floor-list');
-    // Scroll to bottom so the auto-selected latest floor is immediately in view
-    floorListEl.scrollTop = floorListEl.scrollHeight;
+    const countEl = backdrop.querySelector('#stv-m-count');
+    const rangeHintEl = backdrop.querySelector('#stv-range-hint');
 
-    const refreshSelectionUi = () => {
-      backdrop.querySelector('#stv-m-count').textContent = `已选 ${selectedSet.size} / 共 ${total} 楼`;
+    const buildFloorRowHtml = (idx) => {
+      const m = chat[idx];
+      const checked = selectedSet.has(idx);
+      const speaker = m.name || (m.is_user ? userName : charName);
+      const roleTag = m.is_user ? '用户' : 'AI';
+      return `
+        <label class="stv-floor-item ${checked ? 'checked' : ''}" data-floor-idx="${idx}">
+          <input type="checkbox" class="stv-floor-chk" data-idx="${idx}" ${checked ? 'checked' : ''} />
+          <div class="stv-floor-meta">
+            <div class="stv-floor-top">
+              <span class="stv-floor-num">#${idx + 1}</span>
+              <span>${escapeHtml(speaker)}</span>
+              <span class="stv-role-tag">${roleTag}</span>
+            </div>
+            <div class="stv-floor-snippet">${escapeHtml(makeFloorSnippet(m.mes))}</div>
+          </div>
+        </label>
+      `;
+    };
+
+    const updateSelectionCount = () => {
+      countEl.textContent = `已选 ${selectedSet.size} / 共 ${total} 楼`;
+    };
+
+    const renderFloorWindow = ({ preserveScroll = false, scrollToBottom = false } = {}) => {
+      const prevScrollHeight = floorListEl.scrollHeight;
+      const prevScrollTop = floorListEl.scrollTop;
+
+      const parts = [];
+      if (visibleStartIdx > 0) {
+        const nextBatch = Math.min(FLOOR_PAGE_SIZE, visibleStartIdx);
+        parts.push(`
+          <div class="stv-load-more-bar">
+            <span>上方还有 <strong>${visibleStartIdx}</strong> 层更早对话未展开</span>
+            <div class="stv-quick-pills">
+              <button type="button" class="stv-pill-btn" id="stv-load-earlier">加载更早 ${nextBatch} 楼</button>
+              <button type="button" class="stv-pill-btn" id="stv-load-all">展开全部 ${total} 楼</button>
+            </div>
+          </div>
+        `);
+      }
+
+      for (let i = visibleStartIdx; i < total; i++) {
+        parts.push(buildFloorRowHtml(i));
+      }
+
+      floorListEl.innerHTML = parts.join('');
+      rangeHintEl.textContent = `当前显示 #${visibleStartIdx + 1} - #${total}`;
+      updateSelectionCount();
+
+      if (scrollToBottom) {
+        floorListEl.scrollTop = floorListEl.scrollHeight;
+      } else if (preserveScroll) {
+        const delta = floorListEl.scrollHeight - prevScrollHeight;
+        floorListEl.scrollTop = Math.max(0, prevScrollTop + delta);
+      }
+
+      const loadEarlierBtn = floorListEl.querySelector('#stv-load-earlier');
+      if (loadEarlierBtn) {
+        loadEarlierBtn.addEventListener('click', () => {
+          visibleStartIdx = Math.max(0, visibleStartIdx - FLOOR_PAGE_SIZE);
+          renderFloorWindow({ preserveScroll: true });
+        });
+      }
+      const loadAllBtn = floorListEl.querySelector('#stv-load-all');
+      if (loadAllBtn) {
+        loadAllBtn.addEventListener('click', () => {
+          visibleStartIdx = 0;
+          renderFloorWindow({ preserveScroll: true });
+        });
+      }
+    };
+
+    const syncVisibleRowCheckboxes = () => {
+      updateSelectionCount();
       floorListEl.querySelectorAll('.stv-floor-item').forEach(row => {
         const idx = Number(row.dataset.floorIdx);
         const isChecked = selectedSet.has(idx);
@@ -457,38 +586,83 @@
       });
     };
 
-    floorListEl.querySelectorAll('.stv-floor-chk').forEach(chk => {
-      chk.addEventListener('change', () => {
-        const idx = Number(chk.dataset.idx);
-        if (chk.checked) selectedSet.add(idx);
-        else selectedSet.delete(idx);
-        refreshSelectionUi();
+    // Event delegation for floor checkboxes (handles dynamic pagination effortlessly)
+    floorListEl.addEventListener('change', (e) => {
+      const chk = e.target.closest('.stv-floor-chk');
+      if (!chk) return;
+      const idx = Number(chk.dataset.idx);
+      if (chk.checked) selectedSet.add(idx);
+      else selectedSet.delete(idx);
+      const row = chk.closest('.stv-floor-item');
+      if (row) row.classList.toggle('checked', chk.checked);
+      updateSelectionCount();
+    });
+
+    // Initial render scrolled to latest floor
+    renderFloorWindow({ scrollToBottom: true });
+
+    // Jump to specific 1-based floor number
+    const jumpInput = backdrop.querySelector('#stv-jump-input');
+    const performFloorJump = () => {
+      const raw = parseInt(jumpInput.value, 10);
+      if (Number.isNaN(raw)) return;
+      const clamped = Math.min(Math.max(1, raw), total);
+      jumpInput.value = String(clamped);
+      const targetIdx = clamped - 1;
+
+      if (targetIdx < visibleStartIdx) {
+        visibleStartIdx = Math.max(0, targetIdx - 10);
+        renderFloorWindow();
+      }
+
+      const row = floorListEl.querySelector(`.stv-floor-item[data-floor-idx="${targetIdx}"]`);
+      if (row) {
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        row.classList.remove('jump-flash');
+        void row.offsetWidth;
+        row.classList.add('jump-flash');
+        setTimeout(() => row.classList.remove('jump-flash'), 1200);
+      }
+    };
+
+    backdrop.querySelector('#stv-jump-btn').addEventListener('click', performFloorJump);
+    jumpInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        performFloorJump();
+      }
+    });
+
+    // 3-state theme switcher in modal header
+    backdrop.querySelectorAll('.stv-theme-opt').forEach(btn => {
+      btn.addEventListener('click', () => {
+        setPanelTheme(btn.dataset.themeMode);
       });
     });
 
     backdrop.querySelector('#stv-q-latest').addEventListener('click', () => {
       selectedSet.clear();
       selectedSet.add(total - 1);
-      refreshSelectionUi();
+      syncVisibleRowCheckboxes();
       floorListEl.scrollTop = floorListEl.scrollHeight;
     });
 
     backdrop.querySelector('#stv-q-last5').addEventListener('click', () => {
       selectedSet.clear();
       for (let i = Math.max(0, total - 5); i < total; i++) selectedSet.add(i);
-      refreshSelectionUi();
+      syncVisibleRowCheckboxes();
       floorListEl.scrollTop = floorListEl.scrollHeight;
     });
 
     backdrop.querySelector('#stv-q-all').addEventListener('click', () => {
       selectedSet.clear();
       for (let i = 0; i < total; i++) selectedSet.add(i);
-      refreshSelectionUi();
+      syncVisibleRowCheckboxes();
     });
 
     backdrop.querySelector('#stv-q-none').addEventListener('click', () => {
       selectedSet.clear();
-      refreshSelectionUi();
+      syncVisibleRowCheckboxes();
     });
 
     const rxToggle = backdrop.querySelector('#stv-m-inc-rx');
@@ -508,6 +682,7 @@
 
     const collectModalParams = () => ({
       customTitle: backdrop.querySelector('#stv-m-title').value,
+      fallbackTitle: defaultTitle,
       targetCharName: backdrop.querySelector('#stv-m-char').value,
       targetGroup: backdrop.querySelector('#stv-m-group').value,
       selectedFloorIndices: Array.from(selectedSet),
@@ -528,7 +703,7 @@
     });
   }
 
-  /* -------------------- Draggable Floating Ball -------------------- */
+  /* -------------------- Frosted Edge-Docking Floating Bookmark Button -------------------- */
   function syncFloatingBallVisibility() {
     const ball = document.getElementById('stv-float-ball');
     if (!ball) return;
@@ -539,23 +714,63 @@
   function mountFloatingBall() {
     if (document.getElementById('stv-float-ball')) {
       syncFloatingBallVisibility();
+      syncAllThemes();
       return;
     }
 
     const cfg = getSettings();
-    const ball = document.createElement('div');
+    const ball = document.createElement('button');
+    ball.type = 'button';
     ball.id = 'stv-float-ball';
-    ball.title = '酒馆归档箱：点击打开选楼保存弹窗，可拖动位置';
-    ball.textContent = '归档';
+    ball.setAttribute('aria-label', '打开酒馆归档箱选楼保存面板');
+    ball.title = '酒馆归档箱：点击选楼保存，可拖动贴边';
+    ball.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M19 21l-7-4.6L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+        <path d="M9.5 9.5h5"></path>
+      </svg>
+    `;
+    applyThemeToElement(ball);
 
-    if (cfg.floatPos && typeof cfg.floatPos.left === 'number' && typeof cfg.floatPos.top === 'number') {
-      const clampedLeft = Math.min(Math.max(8, cfg.floatPos.left), window.innerWidth - 54);
-      const clampedTop = Math.min(Math.max(8, cfg.floatPos.top), window.innerHeight - 54);
-      ball.style.left = `${clampedLeft}px`;
+    let idleTimer = null;
+    const wakeBall = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      ball.classList.remove('idle');
+    };
+    const scheduleIdle = (delay = 2400) => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (!ball.classList.contains('dragging')) {
+          ball.classList.add('idle');
+        }
+      }, delay);
+    };
+
+    const applyDockedPosition = (edge, topPx) => {
+      const clampedTop = Math.min(Math.max(12, topPx), Math.max(12, window.innerHeight - BALL_SIZE - 12));
+      const snapLeft = edge === 'left' ? EDGE_MARGIN : Math.max(EDGE_MARGIN, window.innerWidth - BALL_SIZE - EDGE_MARGIN);
+      ball.style.left = `${snapLeft}px`;
       ball.style.top = `${clampedTop}px`;
       ball.style.right = 'auto';
       ball.style.bottom = 'auto';
+      ball.classList.toggle('docked-left', edge === 'left');
+      ball.classList.toggle('docked-right', edge !== 'left');
+      return { edge: edge === 'left' ? 'left' : 'right', top: Math.round(clampedTop) };
+    };
+
+    // Restore saved position (supports both new { edge, top } and legacy { left, top })
+    const saved = cfg.floatPos;
+    let currentEdge = 'right';
+    let currentTop = Math.max(60, window.innerHeight - 130);
+    if (saved && typeof saved.top === 'number') {
+      currentTop = saved.top;
+      if (saved.edge === 'left' || saved.edge === 'right') {
+        currentEdge = saved.edge;
+      } else if (typeof saved.left === 'number') {
+        currentEdge = saved.left + BALL_SIZE / 2 < window.innerWidth / 2 ? 'left' : 'right';
+      }
     }
+    applyDockedPosition(currentEdge, currentTop);
 
     let pointerId = null;
     let startX = 0;
@@ -564,7 +779,11 @@
     let origTop = 0;
     let moved = false;
 
+    ball.addEventListener('pointerenter', wakeBall);
+    ball.addEventListener('pointerleave', () => scheduleIdle(1600));
+
     ball.addEventListener('pointerdown', (e) => {
+      wakeBall();
       pointerId = e.pointerId;
       ball.setPointerCapture(pointerId);
       const rect = ball.getBoundingClientRect();
@@ -574,6 +793,7 @@
       origTop = rect.top;
       moved = false;
       ball.classList.add('dragging');
+      ball.classList.remove('docked-left', 'docked-right');
     });
 
     ball.addEventListener('pointermove', (e) => {
@@ -584,8 +804,8 @@
         moved = true;
       }
       if (!moved) return;
-      const nextLeft = Math.min(Math.max(8, origLeft + dx), window.innerWidth - 54);
-      const nextTop = Math.min(Math.max(8, origTop + dy), window.innerHeight - 54);
+      const nextLeft = Math.min(Math.max(EDGE_MARGIN, origLeft + dx), window.innerWidth - BALL_SIZE - EDGE_MARGIN);
+      const nextTop = Math.min(Math.max(12, origTop + dy), window.innerHeight - BALL_SIZE - 12);
       ball.style.left = `${nextLeft}px`;
       ball.style.top = `${nextTop}px`;
       ball.style.right = 'auto';
@@ -598,19 +818,30 @@
       pointerId = null;
       ball.classList.remove('dragging');
 
+      const rect = ball.getBoundingClientRect();
+      const targetEdge = rect.left + rect.width / 2 < window.innerWidth / 2 ? 'left' : 'right';
+      const snapped = applyDockedPosition(targetEdge, rect.top);
+      currentEdge = snapped.edge;
+      currentTop = snapped.top;
+
       if (moved) {
-        const rect = ball.getBoundingClientRect();
-        saveSettings({ floatPos: { left: Math.round(rect.left), top: Math.round(rect.top) } });
+        saveSettings({ floatPos: snapped });
       } else {
         openArchiveModal();
       }
+      scheduleIdle(2200);
     };
 
     ball.addEventListener('pointerup', endDrag);
     ball.addEventListener('pointercancel', endDrag);
 
+    window.addEventListener('resize', () => {
+      applyDockedPosition(currentEdge, currentTop);
+    });
+
     document.body.appendChild(ball);
     syncFloatingBallVisibility();
+    scheduleIdle(2400);
   }
 
   /* -------------------- Extension Settings Drawer & Wand Menu -------------------- */
@@ -618,6 +849,7 @@
     const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (container && !document.getElementById('st_vault_exporter_panel')) {
       const cfg = getSettings();
+      const activeTheme = ['light', 'dark', 'auto'].includes(cfg.panelTheme) ? cfg.panelTheme : 'auto';
       const wrapper = document.createElement('div');
       wrapper.id = 'st_vault_exporter_panel';
       wrapper.className = 'inline-drawer';
@@ -630,8 +862,17 @@
           <div class="st-vault-ext-box">
             <label class="checkbox_label">
               <input id="stv_show_float" type="checkbox" ${cfg.showFloatingBall ? 'checked' : ''} />
-              <span>显示可拖动归档悬浮球（点击快捷选楼保存）</span>
+              <span>显示贴边磨砂归档悬浮按钮（静置半透明，点击快捷选楼）</span>
             </label>
+
+            <label class="st-vault-status-line" for="stv_panel_theme">弹窗与悬浮按钮外观主题：</label>
+            <div class="st-vault-ext-row">
+              <select id="stv_panel_theme" class="text_pole">
+                <option value="auto" ${activeTheme === 'auto' ? 'selected' : ''}>跟随酒馆当前主题</option>
+                <option value="light" ${activeTheme === 'light' ? 'selected' : ''}>日间纸质风</option>
+                <option value="dark" ${activeTheme === 'dark' ? 'selected' : ''}>夜间低眩光风</option>
+              </select>
+            </div>
 
             <label class="st-vault-status-line">本机 App 接收地址（情况 A）：</label>
             <div class="st-vault-ext-row">
@@ -663,6 +904,9 @@
       wrapper.querySelector('#stv_show_float').addEventListener('change', (e) => {
         saveSettings({ showFloatingBall: e.target.checked });
         syncFloatingBallVisibility();
+      });
+      wrapper.querySelector('#stv_panel_theme').addEventListener('change', (e) => {
+        setPanelTheme(e.target.value);
       });
       wrapper.querySelector('#stv_endpoint').addEventListener('change', e => saveSettings({ endpoint: e.target.value.trim() }));
       wrapper.querySelector('#stv_default_group').addEventListener('change', e => saveSettings({ defaultGroup: e.target.value.trim() }));
