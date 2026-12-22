@@ -19,7 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Copy extension files and force-push to st-extension branch
+      - name: Publish extension to st-extension branch
+        env:
+          REPO_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
         run: |
           SRC_DIR="sillytavern-extension/st-vault-exporter"
           TMP_DIR="$(mktemp -d)"
@@ -30,8 +32,6 @@ jobs:
           git init -b st-extension
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore: sync SillyTavern extension from main (${GITHUB_SHA::7})"
-
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git push --force origin st-extension
+          git add .
+          git commit -m "chore: sync st-vault-exporter from ${GITHUB_SHA}"
+          git push --force "${REPO_URL}" st-extension
