@@ -150,6 +150,7 @@ function createBaseSettings() {
   return {
     theme: 'light',
     surfaceEnabled: true,
+    frontendCardRenderEnabled: true,
     viewMode: 'floor',
     defaultCssThemeId: 'css_tavern_warm',
     autoDirectOnImport: false,
@@ -630,6 +631,7 @@ export function normalizeVaultState(raw) {
   }
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
+  settings.frontendCardRenderEnabled = settings.frontendCardRenderEnabled !== false;
   settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
   settings.appearancePresets = Array.isArray(settings.appearancePresets)
     ? settings.appearancePresets.map(normalizeAppearancePreset).filter(Boolean)

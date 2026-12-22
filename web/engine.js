@@ -5,6 +5,16 @@
    preservation, Shadow DOM CSS selector adaptation, and CSS isolation.
    ========================================================================== */
 
+import {
+  isFrontendHtml,
+  findFencedCodeRanges,
+  extractBareFrontendCards,
+  createCardIframeElement,
+  createCollapsedCardDetailsElement,
+} from './cardSandbox.js';
+
+export { isFrontendHtml };
+
 /**
  * Replace SillyTavern {{user}} and {{char}} macros (case-insensitive).
  */
@@ -311,39 +321,141 @@ function formatOutsideHtmlTags(htmlWithText) {
   }).join('');
 }
 
+function escapeCodeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeAttrValue(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
- * Convert processed floor text (after regex pipeline + macro substitution)
- * into clean `{ html, extractedStyles }` ready for Shadow DOM injection.
+ * Extract fenced code blocks (``` / ~~~) into <pre><code> placeholders without
+ * blindly unwrapping ```html blocks, so Track B can inspect every <pre><code>
+ * via isFrontendHtml() after Markdown rendering.
+ */
+function extractFencedCodeBlocks(src, codePlaceholders) {
+  const ranges = findFencedCodeRanges(src);
+  if (ranges.length === 0) return src;
+
+  let out = '';
+  let cursor = 0;
+
+  for (const [fStart, fEnd] of ranges) {
+    out += src.slice(cursor, fStart);
+    const rawBlock = src.slice(fStart, fEnd);
+
+    let lang = '';
+    let codeBody = '';
+
+    // Single-line inline fence e.g. ```html <div>...</div>```
+    const inlineM = rawBlock.match(/^[ \t]{0,3}(`{3,})([a-zA-Z0-9_+-]*)[ \t]+([\s\S]*?)\1[ \t]*$/);
+    if (inlineM && !rawBlock.includes('\n')) {
+      lang = inlineM[2] || '';
+      codeBody = inlineM[3] || '';
+    } else {
+      const firstNl = rawBlock.indexOf('\n');
+      if (firstNl !== -1) {
+        const headerLine = rawBlock.slice(0, firstNl).replace(/\r$/, '');
+        const openM = headerLine.match(/^[ \t]{0,3}(?:`{3,}|~{3,})([a-zA-Z0-9_+-]*)/);
+        lang = openM ? (openM[1] || '') : '';
+
+        let rest = rawBlock.slice(firstNl + 1);
+        // Strip trailing newline and closing fence line
+        rest = rest.replace(/\r?\n?$/, '');
+        const lastNl = rest.lastIndexOf('\n');
+        if (lastNl !== -1) {
+          codeBody = rest.slice(0, lastNl).replace(/\r$/, '');
+        } else {
+          codeBody = '';
+        }
+      }
+    }
+
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(
+      `<pre class="st-codeblock" data-lang="${escapeAttrValue(lang)}"><code>${escapeCodeHtml(codeBody)}</code></pre>`
+    );
+    out += `\n\n\u0000CODEBLOCK_${idx}\u0000\n\n`;
+    cursor = fEnd;
+  }
+
+  out += src.slice(cursor);
+  return out;
+}
+
+/**
+ * Convert 4-space (or tab) indented Markdown code blocks whose dedented content
+ * qualifies as frontend HTML into <pre><code> placeholders so Track B catches them
+ * without turning indented Chinese novel prose into code blocks.
+ */
+function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
+  if (!src || !/(?:^|\n)(?: {4}|\t)/.test(src)) return src;
+  const segments = src.split(/\n{2,}/);
+  let changed = false;
+
+  const mapped = segments.map((seg) => {
+    const lines = seg.split('\n');
+    const nonEmpty = lines.filter(l => l.trim().length > 0);
+    if (nonEmpty.length === 0) return seg;
+    const allIndented = nonEmpty.every(l => /^(?: {4}|\t)/.test(l));
+    if (!allIndented) return seg;
+
+    const dedented = lines.map(l => l.replace(/^(?: {4}|\t)/, '')).join('\n');
+    if (!isFrontendHtml(dedented)) return seg;
+
+    changed = true;
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(
+      `<pre class="st-codeblock" data-lang=""><code>${escapeCodeHtml(dedented)}</code></pre>`
+    );
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  return changed ? mapped.join('\n\n') : src;
+}
+
+/**
+ * Convert processed floor text (after surface regex pipeline + macro substitution)
+ * into `{ html, extractedStyles, trackACards }` ready for Shadow DOM injection.
+ * Pipeline order:
+ *   Surface Regex -> Track A pre-Markdown extraction -> Markdown rendering
+ *   -> (in mountShadowFloor) Track B <pre><code> hijack -> Dialogue quote coloring
  */
 export function renderFloorMarkup(processedText, macroCtx = {}) {
   let src = replaceMacros(processedText ?? '', macroCtx);
 
-  // 1. Unwrap ```html ... ``` front-end status blocks commonly used by ST cards
-  src = src.replace(/```html\s*\r?\n?([\s\S]*?)```/gi, (_, innerHtml) => `\n\n${innerHtml}\n\n`);
+  // 1. Track A (Pre-Markdown): extract bare complete HTML docs & bare <script>
+  //    interactive component blocks outside fenced code blocks into <!--ST_SANDBOX_CARD_N-->
+  const { text: afterTrackA, cards: trackACards } = extractBareFrontendCards(src);
+  src = afterTrackA;
 
-  // 2. Preserve non-HTML fenced code blocks safely
+  // 2. Preserve ALL fenced code blocks (```html, bare ```, ~~~, etc.) as <pre><code>
+  //    for Track B post-Markdown hijacking (aligned with JS-Slash-Runner)
   const codePlaceholders = [];
-  src = src.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
-    const escaped = code
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-    const idx = codePlaceholders.length;
-    codePlaceholders.push(`<pre class="st-codeblock" data-lang="${lang}"><code>${escaped}</code></pre>`);
-    return `\n\n\u0000CODEBLOCK_${idx}\u0000\n\n`;
-  });
+  src = extractFencedCodeBlocks(src, codePlaceholders);
 
-  // 3. Extract inline <style>...</style> blocks BEFORE any HTML/Markdown formatting
+  // 2b. Preserve 4-space indented frontend HTML blocks as <pre><code> for Track B
+  src = extractIndentedFrontendCodeBlocks(src, codePlaceholders);
+
+  // 3. Extract remaining inline <style>...</style> blocks (for static Shadow DOM cards)
   const extractedStyles = [];
   src = src.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_, cssBody) => {
     extractedStyles.push(cssBody);
     return '';
   });
 
-  // 4. Sanitize dangerous script tags and inline event handlers
+  // 4. Sanitize dangerous script tags and inline event handlers in remaining Shadow DOM HTML
   src = sanitizeHtmlFragment(src);
 
-  // 5. Protect complete HTML block cards (<div>, <table>, <details>, <section>, etc.)
+  // 5. Protect remaining static HTML block cards (<div>, <table>, <details>, <section>, etc.)
   //    so Markdown and newline-to-<br> rules NEVER corrupt their internal structure!
   const { text: proseWithPlaceholders, placeholders: htmlBlockPlaceholders } = extractBalancedHtmlBlocks(src);
   src = proseWithPlaceholders;
@@ -359,12 +471,15 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   // 7. Apply inline emphasis & dialogue quote highlighting strictly on prose
   src = formatOutsideHtmlTags(src);
 
-  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK placeholders)
+  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/ST_SANDBOX_CARD placeholders)
   const blocks = src.trim().split(/\n{2,}/);
   const htmlBlocks = blocks.map(block => {
     const trimmed = block.trim();
     if (!trimmed) return '';
     if (/^\u0000(?:HTMLBLOCK|CODEBLOCK)_\d+\u0000$/.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^<!--ST_SANDBOX_CARD_\d+-->$/.test(trimmed)) {
       return trimmed;
     }
     if (/^<(h[1-6]|hr|blockquote)\b/i.test(trimmed)) {
@@ -382,6 +497,7 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   return {
     html: finalHtml,
     extractedStyles: extractedStyles.join('\n'),
+    trackACards,
   };
 }
 
@@ -585,7 +701,55 @@ mark.st-search-mark.active {
   font-weight: 650;
   box-shadow: 0 0 0 2px rgba(184, 107, 66, 0.35);
 }
+iframe.st-card-iframe {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: block;
+  margin: 8px 0;
+  overflow: hidden;
+  min-height: 40px;
+}
+details.st-card-collapsed {
+  margin: 8px 0;
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.08);
+  overflow: hidden;
+}
+details.st-card-collapsed > summary.st-card-collapsed-summary {
+  padding: 7px 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary, inherit);
+  cursor: pointer;
+  user-select: none;
+  list-style-position: inside;
+}
+details.st-card-collapsed > pre.st-card-collapsed-code {
+  margin: 0;
+  border-radius: 0;
+  border-top: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
+  max-height: 360px;
+  overflow: auto;
+}
 `;
+
+function isInsideSandboxCardElement(el, boundary) {
+  let cur = el;
+  while (cur && cur !== boundary) {
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      if (
+        cur.tagName === 'IFRAME' ||
+        cur.hasAttribute('data-st-sandbox-card') ||
+        (cur.classList && (cur.classList.contains('st-card-iframe') || cur.classList.contains('st-card-collapsed')))
+      ) {
+        return true;
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
 
 /**
  * Highlight keyword occurrences safely inside text nodes of a ShadowRoot without breaking HTML tags.
@@ -605,7 +769,11 @@ export function highlightShadowMatches(hostEl, query) {
   const textNodes = [];
   let node;
   while ((node = walker.nextNode())) {
-    if (node.nodeValue && node.nodeValue.toLowerCase().includes(qLower)) {
+    if (
+      node.nodeValue &&
+      node.nodeValue.toLowerCase().includes(qLower) &&
+      !isInsideSandboxCardElement(node.parentNode, root)
+    ) {
       textNodes.push(node);
     }
   }
@@ -641,7 +809,7 @@ const DIALOGUE_SKIP_TAGS = new Set([
   'SCRIPT', 'STYLE', 'CODE', 'PRE', 'BUTTON', 'TEXTAREA', 'INPUT',
   'SELECT', 'OPTION', 'NOSCRIPT', 'SVG', 'MATH', 'IFRAME', 'OBJECT', 'EMBED',
 ]);
-const DIALOGUE_CARD_CLASS_RE = /(?:^|\s)(?:st-card|custom-card|html-card|status-card|interactive-card|card-container|st-status)(?:\s|$)/i;
+const DIALOGUE_CARD_CLASS_RE = /(?:^|\s)(?:st-card|st-card-iframe|st-card-collapsed|custom-card|html-card|status-card|interactive-card|card-container|st-status)(?:\s|$)/i;
 const CHINESE_QUOTE_PAIR_RE = /“[^”\r\n]*”|「[^」\r\n]*」|『[^』\r\n]*』/g;
 
 function shouldSkipDialogueAncestor(el, boundary) {
@@ -650,9 +818,17 @@ function shouldSkipDialogueAncestor(el, boundary) {
     if (cur.nodeType === Node.ELEMENT_NODE) {
       if (DIALOGUE_SKIP_TAGS.has(cur.tagName)) return true;
       if (cur.shadowRoot) return true;
-      if (cur.classList && cur.classList.contains('sv-dialogue-quote')) return true;
+      if (
+        cur.classList &&
+        (cur.classList.contains('sv-dialogue-quote') ||
+          cur.classList.contains('st-card-iframe') ||
+          cur.classList.contains('st-card-collapsed'))
+      ) {
+        return true;
+      }
       if (
         cur.hasAttribute('data-st-card') ||
+        cur.hasAttribute('data-st-sandbox-card') ||
         cur.hasAttribute('data-custom-card') ||
         cur.hasAttribute('data-html-card')
       ) {
@@ -670,7 +846,7 @@ function shouldSkipDialogueAncestor(el, boundary) {
 /**
  * Safely wrap Chinese dialogue quote pairs (“...”, 「...」, 『...』) inside pure prose TextNodes.
  * Never mutates raw HTML strings or touches ASCII double quotes ("), scripts, styles, code,
- * buttons, Shadow DOM hosts, or custom HTML card containers.
+ * buttons, Shadow DOM hosts, sandbox iframes, collapsed frontend <details>, or custom HTML card containers.
  */
 export function applyDialogueQuoteColoring(hostEl, enabled = false) {
   if (!hostEl || !hostEl.shadowRoot) return 0;
@@ -748,9 +924,121 @@ export function applyDialogueQuoteColoring(hostEl, enabled = false) {
 }
 
 /**
- * Mount rendered floor HTML + layered CSS safely inside an isolated ShadowRoot.
+ * Hydrate Track A placeholders (<!--ST_SANDBOX_CARD_N-->) and hijack Track B
+ * post-Markdown <pre><code> blocks matching isFrontendHtml() into sandbox iframes
+ * or collapsed <details> bars.
  */
-export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss = '', archiveCss = '', highlightQuery = '', dialogueColorEnabled = false }) {
+function hydrateDualTrackSandboxCards(msgRoot, { trackACards = [], frontendCardRenderEnabled = true, cardContext = {} } = {}) {
+  if (!msgRoot) return;
+  const renderAsIframe = frontendCardRenderEnabled !== false;
+
+  const buildReplacementNode = (rawHtml) => (
+    renderAsIframe
+      ? createCardIframeElement(rawHtml, cardContext)
+      : createCollapsedCardDetailsElement(rawHtml)
+  );
+
+  // 1. Track A: replace <!--ST_SANDBOX_CARD_N--> comment placeholders
+  if (Array.isArray(trackACards) && trackACards.length > 0) {
+    const commentWalker = document.createTreeWalker(msgRoot, NodeFilter.SHOW_COMMENT, null);
+    const commentNodes = [];
+    let cNode;
+    while ((cNode = commentWalker.nextNode())) {
+      const m = String(cNode.nodeValue || '').match(/^\s*ST_SANDBOX_CARD_(\d+)\s*$/);
+      if (m) {
+        commentNodes.push({ node: cNode, idx: Number(m[1]) });
+      }
+    }
+    for (const item of commentNodes) {
+      const rawHtml = trackACards[item.idx];
+      if (typeof rawHtml !== 'string' || !item.node.parentNode) continue;
+      item.node.parentNode.replaceChild(buildReplacementNode(rawHtml), item.node);
+    }
+  }
+
+  // 2. Track B: post-Markdown <pre><code> hijacking (language-agnostic, aligns with JS-Slash-Runner)
+  const preCodeNodes = Array.from(msgRoot.querySelectorAll('pre > code'));
+  for (const codeEl of preCodeNodes) {
+    const preEl = codeEl.parentElement;
+    if (!preEl || !preEl.parentNode) continue;
+    // Never re-hijack collapsed Track A cards we just mounted
+    if (preEl.closest('details.st-card-collapsed')) continue;
+
+    const rawCode = codeEl.textContent || '';
+    if (!isFrontendHtml(rawCode)) continue;
+
+    preEl.parentNode.replaceChild(buildReplacementNode(rawCode), preEl);
+  }
+}
+
+/**
+ * Extract clean readable prose from a mounted Shadow DOM floor for "复制本层",
+ * strictly ignoring sandbox iframes and collapsed frontend code <details>.
+ */
+export function extractCleanFloorText(hostEl) {
+  if (!hostEl || !hostEl.shadowRoot) return '';
+  const root = hostEl.shadowRoot.querySelector('.st-msg');
+  if (!root) return '';
+
+  const clone = root.cloneNode(true);
+  clone.querySelectorAll(
+    'iframe, .st-card-iframe, details.st-card-collapsed, [data-st-sandbox-card], script, style, noscript'
+  ).forEach(el => el.remove());
+
+  const BLOCK_TAGS = new Set([
+    'P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'BLOCKQUOTE',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'PRE', 'TR', 'HR', 'DETAILS',
+  ]);
+
+  const chunks = [];
+  function walk(node) {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      chunks.push(node.nodeValue || '');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName;
+    if (tag === 'BR') {
+      chunks.push('\n');
+      return;
+    }
+    const isBlock = BLOCK_TAGS.has(tag);
+    if (isBlock && chunks.length > 0) chunks.push('\n');
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      walk(child);
+    }
+    if (isBlock) chunks.push('\n');
+  }
+
+  walk(clone);
+  return chunks
+    .join('')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Mount rendered floor HTML + layered CSS safely inside an isolated ShadowRoot.
+ * Enforces pipeline order:
+ *   Surface Regex -> Track A extraction -> Markdown -> Track B hijack -> Dialogue quote coloring
+ */
+export function mountShadowFloor(
+  hostEl,
+  {
+    html,
+    extractedStyles = '',
+    trackACards = [],
+    globalCss = '',
+    archiveCss = '',
+    highlightQuery = '',
+    dialogueColorEnabled = false,
+    frontendCardRenderEnabled = true,
+    cardContext = {},
+  }
+) {
   if (!hostEl) return [];
   const shadow = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
 
@@ -775,6 +1063,14 @@ export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss
     ${adaptedExtracted.css ? `<style>${adaptedExtracted.css}</style>` : ''}
     <div class="st-msg">${html}</div>
   `;
+
+  const msgRoot = shadow.querySelector('.st-msg');
+  hydrateDualTrackSandboxCards(msgRoot, {
+    trackACards,
+    frontendCardRenderEnabled,
+    cardContext,
+  });
+
   if (dialogueColorEnabled) {
     applyDialogueQuoteColoring(hostEl, true);
   }

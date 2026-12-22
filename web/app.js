@@ -8,7 +8,12 @@ import {
   renderFloorMarkup,
   mountShadowFloor,
   applyDialogueQuoteColoring,
+  extractCleanFloorText,
 } from './engine.js';
+import {
+  ensureCardSandboxBridge,
+  setCardOfflineToastHandler,
+} from './cardSandbox.js';
 import { SANDBOX_SAMPLE_TEXT } from './presets.js';
 import {
   DEFAULT_GROUP_NAME,
@@ -2125,15 +2130,44 @@ function populateReaderCssDropdown(activeThemeId) {
   )).join('');
 }
 
+function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+  }
+  return Promise.resolve(fallbackCopyText(text));
+}
+
+function fallbackCopyText(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.top = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
 function renderReader() {
   const archive = getCurrentArchive();
   const stream = $('reader-stream');
   const surfaceBtn = $('btn-toggle-surface');
   const viewModeBtn = $('btn-toggle-viewmode');
+  const frontendCardsBtn = $('btn-toggle-frontend-cards');
+  const frontendCardsOn = state.settings.frontendCardRenderEnabled !== false;
 
   surfaceBtn.classList.toggle('on', state.settings.surfaceEnabled);
   surfaceBtn.textContent = `表面: ${state.settings.surfaceEnabled ? '开' : '关'}`;
   viewModeBtn.textContent = `视图: ${state.settings.viewMode === 'novel' ? '小说' : '楼层'}`;
+  if (frontendCardsBtn) {
+    frontendCardsBtn.classList.toggle('on', frontendCardsOn);
+    frontendCardsBtn.textContent = `前端卡片渲染: ${frontendCardsOn ? '开' : '关'}`;
+  }
   stream.classList.toggle('novel-mode', state.settings.viewMode === 'novel');
   syncOpsDrawerUi();
 
@@ -2224,6 +2258,7 @@ function renderReader() {
         </div>
         <div class="floor-controls">
           ${swipeHtml}
+          <button type="button" class="icon-btn" data-act="copy-floor" title="复制本层可读正文（自动忽略前端卡片与折叠源码）">复制本层</button>
           <button type="button" class="icon-btn" data-act="view-raw" title="查看/编辑本楼原始文本">原文/编辑</button>
           <button type="button" class="icon-btn" data-act="del-floor" title="删除本楼">删除</button>
         </div>
@@ -2240,15 +2275,22 @@ function renderReader() {
         })
       : rawFloorText;
 
-    const { html, extractedStyles } = renderFloorMarkup(textForRender, macroCtx);
+    const { html, extractedStyles, trackACards } = renderFloorMarkup(textForRender, macroCtx);
     const hostEl = card.querySelector('.floor-shadow-host');
     const marks = mountShadowFloor(hostEl, {
       html,
       extractedStyles,
+      trackACards,
       globalCss,
       archiveCss,
       highlightQuery: activeHighlight,
       dialogueColorEnabled: Boolean(getReaderStyle().dialogueColorEnabled),
+      frontendCardRenderEnabled: frontendCardsOn,
+      cardContext: {
+        userName: macroCtx.userName,
+        charName: macroCtx.charName,
+        floorIdx: idx,
+      },
     });
     if (Array.isArray(marks) && marks.length > 0) {
       inPageMatchMarks.push(...marks);
@@ -2267,6 +2309,18 @@ function renderReader() {
           archive.updatedAt = Date.now();
           await saveVaultState(state);
           renderReader();
+        } else if (act === 'copy-floor') {
+          const cleanText = extractCleanFloorText(hostEl);
+          if (!cleanText) {
+            showToast('本层无可复制正文');
+            return;
+          }
+          try {
+            await copyTextToClipboard(cleanText);
+            showToast('已复制本层正文');
+          } catch (_) {
+            showToast('复制失败，请手动选择复制');
+          }
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
@@ -3722,12 +3776,19 @@ function updateSandboxPreview() {
     isUser: false,
     macroCtx,
   });
-  const { html, extractedStyles } = renderFloorMarkup(afterRegex, macroCtx);
+  const { html, extractedStyles, trackACards } = renderFloorMarkup(afterRegex, macroCtx);
   const defaultTheme = state.cssThemes.find(t => t.id === state.settings.defaultCssThemeId) || state.cssThemes[0];
   mountShadowFloor($('sandbox-preview-host'), {
     html,
     extractedStyles,
+    trackACards,
     globalCss: defaultTheme ? defaultTheme.css : '',
+    frontendCardRenderEnabled: state.settings.frontendCardRenderEnabled !== false,
+    cardContext: {
+      userName: macroCtx.userName,
+      charName: macroCtx.charName,
+      floorIdx: 0,
+    },
   });
 }
 
@@ -3981,6 +4042,8 @@ window.__onNativeStArchivePush = async (rawJsonStr) => {
 
 /* -------------------- Event Bindings -------------------- */
 async function initApp() {
+  setCardOfflineToastHandler((msg) => showToast(msg));
+  ensureCardSandboxBridge();
   state = await loadVaultState();
   customFontsMeta = await listCustomFonts();
   const activeFamily = state?.settings?.readerStyle?.fontFamily;
@@ -4069,9 +4132,50 @@ async function initApp() {
     setImmersiveMode(false);
   });
 
-  // True immersive chrome toggle: tap middle of prose card (ignore buttons/links/selection/empty space)
+  // True immersive chrome toggle: tap middle of prose card (ignore buttons/links/selection/iframe/cards)
   let immTapDown = null;
-  const readerScrollEl = $('reader-scroll');
+  const isInteractiveOrCardPath = (e) => {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+    for (const node of path) {
+      if (!node || node.nodeType !== Node.ELEMENT_NODE) continue;
+      const tag = node.tagName;
+      if (
+        tag === 'IFRAME' || tag === 'DETAILS' ||
+        tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' ||
+        tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO' ||
+        tag === 'AUDIO'
+      ) {
+        return true;
+      }
+      if (
+        node.getAttribute &&
+        (node.getAttribute('role') === 'button' ||
+          node.hasAttribute('data-act') ||
+          node.hasAttribute('data-st-sandbox-card') ||
+          node.hasAttribute('data-st-card'))
+      ) {
+        return true;
+      }
+      if (
+        node.classList &&
+        (node.classList.contains('st-card-iframe') ||
+          node.classList.contains('st-card-collapsed') ||
+          node.classList.contains('floor-controls') ||
+          node.classList.contains('swipe-nav') ||
+          node.classList.contains('floor-jumper-widget') ||
+          node.classList.contains('immersive-exit-fab'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  window.addEventListener('blur', () => {
+    immTapDown = null;
+  });
+
+  const readerScrollEl = $('reader-scroll-container') || $('reader-scroll');
   if (readerScrollEl) {
     readerScrollEl.addEventListener('pointerdown', (e) => {
       if (!document.body.classList.contains('immersive-reading')) {
@@ -4079,6 +4183,10 @@ async function initApp() {
         return;
       }
       if (e.button !== undefined && e.button !== 0) {
+        immTapDown = null;
+        return;
+      }
+      if (isInteractiveOrCardPath(e)) {
         immTapDown = null;
         return;
       }
@@ -4106,34 +4214,16 @@ async function initApp() {
       if (e.clientY < vh * 0.2 || e.clientY > vh * 0.8) return;
       if (e.clientX < vw * 0.12 || e.clientX > vw * 0.88) return;
 
+      if (isInteractiveOrCardPath(e)) return;
+
       // Inspect full composedPath (including inside Shadow DOM!)
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
       let insideFloorCard = false;
       for (const node of path) {
         if (!node || node.nodeType !== Node.ELEMENT_NODE) continue;
-        const tag = node.tagName;
-        if (
-          tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' ||
-          tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO' ||
-          tag === 'AUDIO'
-        ) {
-          return;
-        }
-        if (node.getAttribute && (node.getAttribute('role') === 'button' || node.hasAttribute('data-act'))) {
-          return;
-        }
-        if (node.classList) {
-          if (
-            node.classList.contains('floor-controls') ||
-            node.classList.contains('swipe-nav') ||
-            node.classList.contains('floor-jumper-widget') ||
-            node.classList.contains('immersive-exit-fab')
-          ) {
-            return;
-          }
-          if (node.classList.contains('floor-card')) {
-            insideFloorCard = true;
-          }
+        if (node.classList && node.classList.contains('floor-card')) {
+          insideFloorCard = true;
+          break;
         }
       }
       if (!insideFloorCard) return;
@@ -4333,6 +4423,15 @@ async function initApp() {
     state.settings.viewMode = state.settings.viewMode === 'novel' ? 'floor' : 'novel';
     await saveVaultState(state);
     renderReader();
+  });
+
+  $('btn-toggle-frontend-cards')?.addEventListener('click', async () => {
+    const nextOn = !(state.settings.frontendCardRenderEnabled !== false);
+    state.settings.frontendCardRenderEnabled = nextOn;
+    await saveVaultState(state);
+    renderReader();
+    updateSandboxPreview();
+    showToast(nextOn ? '已开启前端卡片渲染（独立沙盒 iframe）' : '已关闭前端卡片渲染（前端代码自动折叠）');
   });
 
   $('btn-doc-settings').addEventListener('click', () => {
