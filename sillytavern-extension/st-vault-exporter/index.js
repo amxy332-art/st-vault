@@ -1,13 +1,15 @@
 /* ==========================================================================
-   SillyTavern Third-Party Extension: ST Vault Exporter v2.1.0 (酒馆归档箱联动)
+   SillyTavern Third-Party Extension: ST Vault Exporter v2.2.0 (酒馆归档箱联动)
    放入路径: SillyTavern/public/scripts/extensions/third-party/st-vault-exporter/
    升级特性:
-   1. 严格仅抓取当前角色卡局部正则 (charObj.data.extensions.regex_scripts)，
-      彻底过滤酒馆全局正则与预设正则，并在保存弹窗中支持核对与勾选。
-   2. 磨砂半透明贴边吸附小尺寸悬浮书签按钮（静置降低透明度，不遮挡阅读），
+   1. 角色局部正则导出携带分组元信息（默认以当前角色名分组，保留原分组字段），
+      并支持自动检测与勾选同步当前激活预设（Preset / Prompt Manager）中的正则。
+   2. 自绘主题一致的「目标保存分组」下拉选择器（移除原生 datalist），
+      按角色名独立存储与展示历史分组，支持一键删除单条历史分组与稳固相对定位。
+   3. 磨砂半透明贴边吸附小尺寸悬浮书签按钮（静置降低透明度，不遮挡阅读），
       并支持日间纸质风 / 夜间低眩光风 / 跟随酒馆主题三态切换与高对比度输入框。
-   3. 完整读取 SillyTavern 全量 ctx.chat 数组，支持分页加载更早楼层与楼层号直达跳转。
-   4. 记录名称输入框默认留空（默认名称仅作 placeholder 提示），留空保存时自动回退。
+   4. 完整读取 SillyTavern 全量 ctx.chat 数组，支持分页加载更早楼层与楼层号直达跳转。
+   5. 记录名称输入框默认留空（默认名称仅作 placeholder 提示），留空保存时自动回退。
    ========================================================================== */
 
 (() => {
@@ -20,10 +22,12 @@
     endpoint: 'http://127.0.0.1:9527',
     defaultGroup: '',
     recentGroups: [],
+    recentGroupsByChar: {}, // { [charName]: string[] }
     showFloatingBall: true,
     floatPos: null, // { edge: 'left'|'right', top: number } (also compatible with legacy { left, top })
     panelTheme: 'auto', // 'light' | 'dark' | 'auto'
     includeRegexSnapshot: true,
+    includePresetRegex: false,
     includeAvatarThumb: true,
     deleteAfterPush: false,
   };
@@ -163,34 +167,196 @@
     }
   }
 
+  function extractExplicitRegexGroup(r) {
+    if (!r || typeof r !== 'object') return '';
+    const candidates = [r.group, r.groupName, r.folder, r.category];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) return c.trim();
+    }
+    return '';
+  }
+
+  function normalizeRegexScript(r, { fallbackName, defaultGroup, source, presetName } = {}) {
+    if (!r || typeof r !== 'object') return null;
+    const findRegex = r.findRegex ?? r.find_regex ?? '';
+    if (!findRegex) return null;
+    const disabled = Boolean(r.disabled ?? (r.enabled === false));
+    if (disabled) return null;
+
+    const explicitGroup = source === 'preset' ? '' : extractExplicitRegexGroup(r);
+    const resolvedGroup = String(explicitGroup || defaultGroup || '').trim();
+
+    const item = {
+      id: r.id,
+      scriptName: r.scriptName || r.script_name || fallbackName || '正则脚本',
+      findRegex,
+      replaceString: r.replaceString ?? r.replace_string ?? '',
+      trimStrings: Array.isArray(r.trimStrings)
+        ? r.trimStrings
+        : (Array.isArray(r.trim_strings) ? r.trim_strings : []),
+      placement: Array.isArray(r.placement) ? r.placement : [2],
+      disabled: false,
+      markdownOnly: Boolean(r.markdownOnly ?? r.markdown_only),
+      promptOnly: Boolean(r.promptOnly ?? r.prompt_only),
+      source: source || 'character',
+    };
+
+    if (resolvedGroup) {
+      item.group = resolvedGroup;
+      item.groupName = resolvedGroup;
+    }
+    if (source === 'preset' && presetName) {
+      item.presetName = presetName;
+    }
+    if (source === 'character') {
+      item._hasExplicitGroup = Boolean(explicitGroup);
+    }
+    return item;
+  }
+
   /**
    * STRICT Character-Scoped Regex Collector:
    * ONLY reads `charObj.data.extensions.regex_scripts` on the active character card.
-   * Explicitly excludes SillyTavern global regex (`ctx.extensionSettings.regex`)
-   * and preset regex (`chatCompletionSettings` / `oai_settings` / aggregated helpers).
+   * Preserves any existing group metadata on the script, or defaults to the active character name.
    */
-  function collectCharacterScopedRegexOnly(ctx) {
+  function collectCharacterScopedRegexOnly(ctx, charName) {
     try {
       const charObj = ctx?.characters?.[ctx.characterId];
       const scoped = charObj?.data?.extensions?.regex_scripts;
       if (!Array.isArray(scoped)) return [];
-      return scoped
-        .filter(r => r && typeof r === 'object' && r.findRegex && !r.disabled)
-        .map(r => ({
-          id: r.id,
-          scriptName: r.scriptName || '角色局部正则',
-          findRegex: r.findRegex,
-          replaceString: r.replaceString ?? '',
-          trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
-          placement: Array.isArray(r.placement) ? r.placement : [2],
-          disabled: Boolean(r.disabled),
-          markdownOnly: Boolean(r.markdownOnly),
-          promptOnly: Boolean(r.promptOnly),
-        }));
+      const fallbackGroup = String(charName || ctx?.name2 || 'Character').trim() || 'Character';
+      const result = [];
+      for (const r of scoped) {
+        const normalized = normalizeRegexScript(r, {
+          fallbackName: '角色局部正则',
+          defaultGroup: fallbackGroup,
+          source: 'character',
+        });
+        if (normalized) result.push(normalized);
+      }
+      return result;
     } catch (e) {
       console.warn('[ST Vault] Failed to read character-scoped regex:', e);
       return [];
     }
+  }
+
+  /**
+   * Resolve the currently active SillyTavern preset name (Chat Completion / Prompt Manager / Text Completion).
+   */
+  function resolveActivePresetName(ctx) {
+    try {
+      const pm = typeof ctx?.getPresetManager === 'function' ? ctx.getPresetManager() : null;
+      const fromPm = pm && typeof pm.getSelectedPresetName === 'function' ? pm.getSelectedPresetName() : '';
+      if (typeof fromPm === 'string' && fromPm.trim()) return fromPm.trim();
+
+      const pmOpenAi = typeof ctx?.getPresetManager === 'function' ? ctx.getPresetManager('openai') : null;
+      const fromOpenAiPm = pmOpenAi && typeof pmOpenAi.getSelectedPresetName === 'function' ? pmOpenAi.getSelectedPresetName() : '';
+      if (typeof fromOpenAiPm === 'string' && fromOpenAiPm.trim()) return fromOpenAiPm.trim();
+
+      const fromSettings = ctx?.chatCompletionSettings?.preset_settings_openai;
+      if (typeof fromSettings === 'string' && fromSettings.trim()) return fromSettings.trim();
+
+      const domSelectors = [
+        '#settings_preset_openai option:checked',
+        '#settings_preset_textgenerationwebui option:checked',
+        '#settings_preset_kobold option:checked',
+        '#settings_preset_novel option:checked',
+      ];
+      for (const sel of domSelectors) {
+        const text = document.querySelector(sel)?.textContent?.trim();
+        if (text) return text;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  /**
+   * Active Preset Regex Collector:
+   * Inspects SillyTavern's active Preset / Prompt Manager / Scoped Preset Regex locations
+   * without touching SillyTavern global regex (`ctx.extensionSettings.regex`).
+   */
+  function collectActivePresetRegex(ctx) {
+    const detectedName = resolveActivePresetName(ctx);
+    const presetGroup = detectedName || '当前预设';
+    const rawCandidates = [];
+
+    const pushIfArray = (arr) => {
+      if (Array.isArray(arr) && arr.length > 0) {
+        rawCandidates.push(...arr);
+      }
+    };
+
+    try {
+      // 1. Official PresetManager active preset object (Preset / Prompt Manager scoped regex)
+      if (typeof ctx?.getPresetManager === 'function') {
+        const managers = [ctx.getPresetManager(), ctx.getPresetManager('openai')].filter(Boolean);
+        for (const pm of managers) {
+          const name = (typeof pm.getSelectedPresetName === 'function' ? pm.getSelectedPresetName() : '') || detectedName;
+          if (name && typeof pm.getPresetSettings === 'function') {
+            const presetObj = pm.getPresetSettings(name);
+            pushIfArray(presetObj?.extensions?.regex_scripts);
+            pushIfArray(presetObj?.regex_scripts);
+          }
+          if (name && typeof pm.getCompletionPresetByName === 'function') {
+            const presetObj = pm.getCompletionPresetByName(name);
+            pushIfArray(presetObj?.extensions?.regex_scripts);
+            pushIfArray(presetObj?.regex_scripts);
+          }
+          if (typeof pm.getSelectedPreset === 'function') {
+            const selected = pm.getSelectedPreset();
+            if (selected && typeof selected === 'object') {
+              pushIfArray(selected?.extensions?.regex_scripts);
+              pushIfArray(selected?.regex_scripts);
+            }
+          }
+        }
+      }
+
+      // 2. Live Chat Completion settings (oai_settings.extensions.regex_scripts)
+      pushIfArray(ctx?.chatCompletionSettings?.extensions?.regex_scripts);
+      pushIfArray(ctx?.chatCompletionSettings?.regex_scripts);
+
+      // 3. Extension-managed preset regex maps
+      if (detectedName) {
+        pushIfArray(ctx?.extensionSettings?.regex_presets?.[detectedName]);
+        pushIfArray(ctx?.extensionSettings?.preset_regex?.[detectedName]);
+      }
+
+      // 4. TavernHelper / JS-Slash-Runner preset-scoped regex API fallback
+      if (rawCandidates.length === 0 && typeof window !== 'undefined' && typeof window.TavernHelper?.getTavernRegexes === 'function') {
+        try {
+          const thList = window.TavernHelper.getTavernRegexes({ scope: 'preset', enable_state: 'enabled' });
+          pushIfArray(thList);
+        } catch (_) {}
+      }
+    } catch (e) {
+      console.warn('[ST Vault] Failed to read active preset regex:', e);
+    }
+
+    const seen = new Set();
+    const scripts = [];
+    for (const raw of rawCandidates) {
+      const normalized = normalizeRegexScript(raw, {
+        fallbackName: '预设正则',
+        defaultGroup: presetGroup,
+        source: 'preset',
+        presetName: presetGroup,
+      });
+      if (!normalized) continue;
+      const sig = normalized.id
+        ? `id:${normalized.id}`
+        : `sig:${normalized.scriptName}\0${normalized.findRegex}\0${normalized.replaceString}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      scripts.push(normalized);
+    }
+
+    return {
+      presetName: presetGroup,
+      hasPresetName: Boolean(detectedName),
+      scripts,
+    };
   }
 
   function makeFloorSnippet(mes) {
@@ -204,12 +370,73 @@
     return clean.length > 56 ? clean.slice(0, 56) + '…' : clean;
   }
 
-  function rememberRecentGroup(groupName) {
+  /* -------------------- Per-Character Recent Group History -------------------- */
+  function normalizeCharGroupKey(charName) {
+    return String(charName || '').trim() || 'Character';
+  }
+
+  function getRecentGroupsForChar(charName) {
+    const cfg = getSettings();
+    const map = (cfg.recentGroupsByChar && typeof cfg.recentGroupsByChar === 'object')
+      ? cfg.recentGroupsByChar
+      : {};
+    const key = normalizeCharGroupKey(charName);
+    const list = map[key];
+    if (!Array.isArray(list)) return [];
+    return list.filter(g => typeof g === 'string' && g.trim() && g.trim() !== '默认分组');
+  }
+
+  function rememberRecentGroup(charName, groupName) {
     const clean = String(groupName || '').trim();
     if (!clean || clean === '默认分组') return;
     const cfg = getSettings();
-    const next = [clean, ...(Array.isArray(cfg.recentGroups) ? cfg.recentGroups : []).filter(g => g !== clean)].slice(0, 12);
-    saveSettings({ recentGroups: next });
+    const key = normalizeCharGroupKey(charName);
+    const map = (cfg.recentGroupsByChar && typeof cfg.recentGroupsByChar === 'object')
+      ? { ...cfg.recentGroupsByChar }
+      : {};
+    const prev = Array.isArray(map[key]) ? map[key] : [];
+    map[key] = [clean, ...prev.filter(g => g !== clean)].slice(0, 20);
+    saveSettings({ recentGroupsByChar: map });
+  }
+
+  function removeRecentGroup(charName, groupName) {
+    const clean = String(groupName || '').trim();
+    if (!clean) return;
+    const cfg = getSettings();
+    const key = normalizeCharGroupKey(charName);
+    const map = (cfg.recentGroupsByChar && typeof cfg.recentGroupsByChar === 'object')
+      ? { ...cfg.recentGroupsByChar }
+      : {};
+    const prev = Array.isArray(map[key]) ? map[key] : [];
+    map[key] = prev.filter(g => g !== clean);
+    saveSettings({ recentGroupsByChar: map });
+  }
+
+  function finalizeRegexListForExport(list, charName) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const copy = { ...raw };
+      const hasExplicit = Boolean(copy._hasExplicitGroup);
+      delete copy._hasExplicitGroup;
+
+      if (copy.source !== 'preset' && !hasExplicit) {
+        copy.group = charName;
+        copy.groupName = charName;
+      } else if (copy.group && !copy.groupName) {
+        copy.groupName = copy.group;
+      } else if (copy.groupName && !copy.group) {
+        copy.group = copy.groupName;
+      }
+
+      const sig = `${copy.source || 'character'}::${copy.group || ''}::${copy.id || `${copy.scriptName}\0${copy.findRegex}\0${copy.replaceString}`}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push(copy);
+    }
+    return out;
   }
 
   /**
@@ -223,6 +450,8 @@
     targetGroup,
     selectedFloorIndices, // 0-based ascending array
     selectedRegexList,
+    selectedPresetRegexList,
+    activePresetName,
   }) {
     if (!ctx || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
       throw new Error('当前对话为空，没有可保存的楼层');
@@ -263,6 +492,11 @@
       };
     });
 
+    const mergedRegex = finalizeRegexListForExport(
+      [...(selectedRegexList || []), ...(selectedPresetRegexList || [])],
+      charName
+    );
+
     const payload = {
       type: 'st_vault_package',
       version: 2,
@@ -276,7 +510,8 @@
       userName,
       selectedFloors,
       messages,
-      characterRegex: cfg.includeRegexSnapshot ? (selectedRegexList || []) : [],
+      characterRegex: mergedRegex,
+      activePresetName: activePresetName || undefined,
     };
 
     return { payload, sortedZeroBased };
@@ -318,16 +553,20 @@
     const ctx = getCtx();
     try {
       const { payload, sortedZeroBased } = await buildV2ArchivePackage({ ctx, ...modalParams });
-      rememberRecentGroup(payload.targetGroup);
+      rememberRecentGroup(payload.targetCharacter.name, payload.targetGroup);
 
       const groupLabel = payload.targetGroup || '默认分组';
-      const rxCount = payload.characterRegex.length;
+      const charRxCount = payload.characterRegex.filter(r => r.source !== 'preset').length;
+      const presetRxCount = payload.characterRegex.filter(r => r.source === 'preset').length;
+      const rxSummary = presetRxCount > 0
+        ? `正则 ${payload.characterRegex.length} 条（角色 ${charRxCount} + 预设 ${presetRxCount}）`
+        : `角色局部正则 ${charRxCount} 条`;
 
       if (forceFileDownload) {
         const fname = triggerFileDownload(payload);
         notify(
           'success',
-          `已导出归档包「${fname}」（${payload.targetCharacter.name} / ${groupLabel}，${payload.messages.length} 楼，角色局部正则 ${rxCount} 条）`
+          `已导出归档包「${fname}」（${payload.targetCharacter.name} / ${groupLabel}，${payload.messages.length} 楼，${rxSummary}）`
         );
         closeArchiveModal();
         return;
@@ -347,7 +586,7 @@
         }
         notify(
           'success',
-          `已直传归档箱 App：「${payload.title}」→ ${payload.targetCharacter.name}/${groupLabel}（${payload.messages.length} 楼，角色局部正则 ${rxCount} 条）`
+          `已直传归档箱 App：「${payload.title}」→ ${payload.targetCharacter.name}/${groupLabel}（${payload.messages.length} 楼，${rxSummary}）`
         );
         closeArchiveModal();
         await maybeRemoveSelectedFloors(ctx, sortedZeroBased);
@@ -384,7 +623,9 @@
     const total = chat.length;
     const charName = ctx.name2 || 'Character';
     const userName = ctx.name1 || 'User';
-    const capturedRegex = collectCharacterScopedRegexOnly(ctx);
+    const capturedRegex = collectCharacterScopedRegexOnly(ctx, charName);
+    const presetRegexInfo = collectActivePresetRegex(ctx);
+    const presetRegexScripts = presetRegexInfo.scripts;
     const defaultTitle = `${charName} · ${new Date().toLocaleDateString('zh-CN')}`;
     const activeTheme = ['light', 'dark', 'auto'].includes(cfg.panelTheme) ? cfg.panelTheme : 'auto';
 
@@ -402,23 +643,31 @@
     // Default: auto-select ONLY the latest floor (total - 1)
     const selectedSet = new Set([total - 1]);
     const selectedRegexIdx = new Set(capturedRegex.map((_, i) => i));
+    const selectedPresetRegexIdx = new Set(presetRegexScripts.map((_, i) => i));
 
     // Lightweight pagination window: render latest FLOOR_PAGE_SIZE floors first,
     // allow loading earlier batches or jumping directly to any floor #1..total.
     let visibleStartIdx = Math.max(0, total - FLOOR_PAGE_SIZE);
 
-    const recentGroupsHtml = (cfg.recentGroups || [])
-      .map(g => `<option value="${escapeHtml(g)}"></option>`)
-      .join('');
-
     const regexHtml = capturedRegex.length > 0
       ? capturedRegex.map((r, i) => `
           <label class="stv-regex-row">
             <input type="checkbox" class="stv-rx-chk" data-rx-idx="${i}" checked />
-            <span>${escapeHtml(r.scriptName)}</span>
+            <span class="stv-rx-name">${escapeHtml(r.scriptName)}</span>
+            ${r.group ? `<span class="stv-rx-group-tag">${escapeHtml(r.group)}</span>` : ''}
           </label>
         `).join('')
-      : `<div class="stv-regex-empty">当前角色卡未绑定启用的局部正则（已自动过滤全局与预设正则）</div>`;
+      : `<div class="stv-regex-empty">当前角色卡未绑定启用的局部正则（已自动排除全局正则）</div>`;
+
+    const presetRegexHtml = presetRegexScripts.length > 0
+      ? presetRegexScripts.map((r, i) => `
+          <label class="stv-regex-row">
+            <input type="checkbox" class="stv-preset-rx-chk" data-preset-rx-idx="${i}" checked />
+            <span class="stv-rx-name">${escapeHtml(r.scriptName)}</span>
+            <span class="stv-rx-group-tag">${escapeHtml(r.group || presetRegexInfo.presetName)}</span>
+          </label>
+        `).join('')
+      : `<div class="stv-regex-empty">当前激活预设「${escapeHtml(presetRegexInfo.presetName)}」未检测到启用的正则脚本</div>`;
 
     backdrop.innerHTML = `
       <div class="stv-modal" role="dialog" aria-modal="true">
@@ -443,12 +692,19 @@
           <div class="stv-field-grid">
             <div class="stv-field">
               <label for="stv-m-char">目标角色</label>
-              <input id="stv-m-char" class="stv-input" type="text" value="${escapeHtml(charName)}" placeholder="角色名" />
+              <input id="stv-m-char" class="stv-input" type="text" value="${escapeHtml(charName)}" placeholder="角色名" autocomplete="off" />
             </div>
-            <div class="stv-field">
+            <div class="stv-field stv-group-field">
               <label for="stv-m-group">目标保存分组（留空 = 默认分组）</label>
-              <input id="stv-m-group" class="stv-input" type="text" list="stv-recent-groups" value="${escapeHtml(cfg.defaultGroup || '')}" placeholder="默认分组" />
-              <datalist id="stv-recent-groups">${recentGroupsHtml}</datalist>
+              <div class="stv-group-combobox" id="stv-group-combobox">
+                <input id="stv-m-group" class="stv-input stv-group-input" type="text" value="${escapeHtml(cfg.defaultGroup || '')}" placeholder="默认分组" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="stv-group-dropdown" />
+                <button type="button" class="stv-group-toggle" id="stv-group-toggle" aria-label="展开历史分组" title="展开/收起该角色的历史分组">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 6l4 4 4-4"></path>
+                  </svg>
+                </button>
+                <div class="stv-group-dropdown" id="stv-group-dropdown" role="listbox" aria-label="该角色的历史保存分组"></div>
+              </div>
             </div>
           </div>
 
@@ -473,17 +729,28 @@
             <div class="stv-floor-list" id="stv-m-floor-list"></div>
           </div>
 
-          <!-- Captured Character-Scoped Regex Summary & Checklist -->
+          <!-- Captured Character-Scoped & Active Preset Regex Summary & Checklist -->
           <div class="stv-section-box">
             <div class="stv-section-bar">
-              <span>当前角色卡局部正则：<strong>${capturedRegex.length} 条</strong>（已排除全局/预设）</span>
-              <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+              <span>角色卡局部正则：<strong>${capturedRegex.length} 条</strong>（自动归入角色分组）</span>
+              <label class="stv-inline-check">
                 <input type="checkbox" id="stv-m-inc-rx" ${cfg.includeRegexSnapshot ? 'checked' : ''} />
                 <span>随附导入</span>
               </label>
             </div>
             <div class="stv-regex-list" id="stv-m-rx-list" style="display:${cfg.includeRegexSnapshot ? 'flex' : 'none'};">
               ${regexHtml}
+            </div>
+
+            <div class="stv-section-bar stv-section-subbar">
+              <span>当前预设「${escapeHtml(presetRegexInfo.presetName)}」：<strong>${presetRegexScripts.length} 条</strong></span>
+              <label class="stv-inline-check">
+                <input type="checkbox" id="stv-m-inc-preset-rx" ${cfg.includePresetRegex ? 'checked' : ''} />
+                <span>同步当前预设正则</span>
+              </label>
+            </div>
+            <div class="stv-regex-list" id="stv-m-preset-rx-list" style="display:${cfg.includePresetRegex ? 'flex' : 'none'};">
+              ${presetRegexHtml}
             </div>
           </div>
         </div>
@@ -498,9 +765,116 @@
 
     backdrop.classList.add('open');
 
+    const modalEl = backdrop.querySelector('.stv-modal');
+    const charInput = backdrop.querySelector('#stv-m-char');
+    const groupCombobox = backdrop.querySelector('#stv-group-combobox');
+    const groupInput = backdrop.querySelector('#stv-m-group');
+    const groupToggleBtn = backdrop.querySelector('#stv-group-toggle');
+    const groupDropdown = backdrop.querySelector('#stv-group-dropdown');
     const floorListEl = backdrop.querySelector('#stv-m-floor-list');
     const countEl = backdrop.querySelector('#stv-m-count');
     const rangeHintEl = backdrop.querySelector('#stv-range-hint');
+
+    /* -------------------- Custom Per-Character Group Combobox -------------------- */
+    let isDropdownOpen = false;
+    let isFiltering = false;
+
+    const renderGroupDropdown = () => {
+      const activeChar = charInput.value;
+      const charKeyLabel = normalizeCharGroupKey(activeChar);
+      const allGroups = getRecentGroupsForChar(activeChar);
+      const query = groupInput.value.trim();
+      const filtered = (isFiltering && query)
+        ? allGroups.filter(g => g.toLowerCase().includes(query.toLowerCase()))
+        : allGroups;
+
+      if (allGroups.length === 0) {
+        groupDropdown.innerHTML = `<div class="stv-group-empty">「${escapeHtml(charKeyLabel)}」暂无历史分组，直接输入即可新建</div>`;
+        return;
+      }
+
+      if (filtered.length === 0) {
+        groupDropdown.innerHTML = `<div class="stv-group-empty">无匹配历史分组，将新建「${escapeHtml(query)}」</div>`;
+        return;
+      }
+
+      groupDropdown.innerHTML = filtered.map(g => `
+        <div class="stv-group-option ${g === query ? 'active' : ''}" role="option" aria-selected="${g === query ? 'true' : 'false'}" data-group="${escapeHtml(g)}">
+          <span class="stv-group-option-label">${escapeHtml(g)}</span>
+          <button type="button" class="stv-group-del-btn" data-del-group="${escapeHtml(g)}" aria-label="删除历史分组 ${escapeHtml(g)}" title="删除该历史分组">×</button>
+        </div>
+      `).join('');
+    };
+
+    const openGroupDropdown = ({ filter = false } = {}) => {
+      isFiltering = filter;
+      isDropdownOpen = true;
+      renderGroupDropdown();
+      groupDropdown.classList.add('open');
+      groupCombobox.classList.add('open');
+      groupInput.setAttribute('aria-expanded', 'true');
+    };
+
+    const closeGroupDropdown = () => {
+      isDropdownOpen = false;
+      groupDropdown.classList.remove('open');
+      groupCombobox.classList.remove('open');
+      groupInput.setAttribute('aria-expanded', 'false');
+    };
+
+    groupInput.addEventListener('focus', () => openGroupDropdown({ filter: false }));
+    groupInput.addEventListener('click', () => {
+      if (!isDropdownOpen) openGroupDropdown({ filter: false });
+    });
+    groupInput.addEventListener('input', () => openGroupDropdown({ filter: true }));
+    groupInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && isDropdownOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeGroupDropdown();
+      }
+    });
+
+    groupToggleBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (isDropdownOpen) {
+        closeGroupDropdown();
+      } else {
+        openGroupDropdown({ filter: false });
+        groupInput.focus();
+      }
+    });
+
+    groupDropdown.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('.stv-group-del-btn');
+      if (delBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const targetGroup = delBtn.dataset.delGroup;
+        removeRecentGroup(charInput.value, targetGroup);
+        renderGroupDropdown();
+        return;
+      }
+
+      const opt = e.target.closest('.stv-group-option');
+      if (opt) {
+        e.preventDefault();
+        e.stopPropagation();
+        groupInput.value = opt.dataset.group || '';
+        closeGroupDropdown();
+      }
+    });
+
+    charInput.addEventListener('input', () => {
+      if (isDropdownOpen) renderGroupDropdown();
+    });
+
+    modalEl.addEventListener('pointerdown', (e) => {
+      if (isDropdownOpen && !groupCombobox.contains(e.target)) {
+        closeGroupDropdown();
+      }
+    });
 
     const buildFloorRowHtml = (idx) => {
       const m = chat[idx];
@@ -670,6 +1044,8 @@
     rxToggle.addEventListener('change', () => {
       saveSettings({ includeRegexSnapshot: rxToggle.checked });
       rxListEl.style.display = rxToggle.checked ? 'flex' : 'none';
+      const drawerChk = document.getElementById('stv_inc_regex');
+      if (drawerChk) drawerChk.checked = rxToggle.checked;
     });
 
     rxListEl.querySelectorAll('.stv-rx-chk').forEach(chk => {
@@ -680,15 +1056,36 @@
       });
     });
 
+    const presetRxToggle = backdrop.querySelector('#stv-m-inc-preset-rx');
+    const presetRxListEl = backdrop.querySelector('#stv-m-preset-rx-list');
+    presetRxToggle.addEventListener('change', () => {
+      saveSettings({ includePresetRegex: presetRxToggle.checked });
+      presetRxListEl.style.display = presetRxToggle.checked ? 'flex' : 'none';
+      const drawerChk = document.getElementById('stv_inc_preset_regex');
+      if (drawerChk) drawerChk.checked = presetRxToggle.checked;
+    });
+
+    presetRxListEl.querySelectorAll('.stv-preset-rx-chk').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const idx = Number(chk.dataset.presetRxIdx);
+        if (chk.checked) selectedPresetRegexIdx.add(idx);
+        else selectedPresetRegexIdx.delete(idx);
+      });
+    });
+
     const collectModalParams = () => ({
       customTitle: backdrop.querySelector('#stv-m-title').value,
       fallbackTitle: defaultTitle,
-      targetCharName: backdrop.querySelector('#stv-m-char').value,
-      targetGroup: backdrop.querySelector('#stv-m-group').value,
+      targetCharName: charInput.value,
+      targetGroup: groupInput.value,
       selectedFloorIndices: Array.from(selectedSet),
       selectedRegexList: rxToggle.checked
         ? capturedRegex.filter((_, i) => selectedRegexIdx.has(i))
         : [],
+      selectedPresetRegexList: presetRxToggle.checked
+        ? presetRegexScripts.filter((_, i) => selectedPresetRegexIdx.has(i))
+        : [],
+      activePresetName: presetRegexInfo.hasPresetName ? presetRegexInfo.presetName : '',
     });
 
     backdrop.querySelector('#stv-m-close').addEventListener('click', closeArchiveModal);
@@ -882,7 +1279,11 @@
 
             <label class="checkbox_label">
               <input id="stv_inc_regex" type="checkbox" ${cfg.includeRegexSnapshot ? 'checked' : ''} />
-              <span>默认随附当前角色卡局部正则（已排除全局与预设正则）</span>
+              <span>默认随附当前角色卡局部正则（自动归入角色分组）</span>
+            </label>
+            <label class="checkbox_label">
+              <input id="stv_inc_preset_regex" type="checkbox" ${cfg.includePresetRegex ? 'checked' : ''} />
+              <span>默认同步当前激活预设正则（归入对应预设名称分组）</span>
             </label>
             <label class="checkbox_label">
               <input id="stv_inc_avatar" type="checkbox" ${cfg.includeAvatarThumb ? 'checked' : ''} />
@@ -911,6 +1312,7 @@
       wrapper.querySelector('#stv_endpoint').addEventListener('change', e => saveSettings({ endpoint: e.target.value.trim() }));
       wrapper.querySelector('#stv_default_group').addEventListener('change', e => saveSettings({ defaultGroup: e.target.value.trim() }));
       wrapper.querySelector('#stv_inc_regex').addEventListener('change', e => saveSettings({ includeRegexSnapshot: e.target.checked }));
+      wrapper.querySelector('#stv_inc_preset_regex').addEventListener('change', e => saveSettings({ includePresetRegex: e.target.checked }));
       wrapper.querySelector('#stv_inc_avatar').addEventListener('change', e => saveSettings({ includeAvatarThumb: e.target.checked }));
       wrapper.querySelector('#stv_del_after').addEventListener('change', e => saveSettings({ deleteAfterPush: e.target.checked }));
       wrapper.querySelector('#stv_btn_open_modal').addEventListener('click', openArchiveModal);

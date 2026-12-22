@@ -385,6 +385,147 @@
   box-shadow: 0 0 0 2px var(--stv-accent-soft) !important;
 }
 
+/* Custom Themed Group Combobox (replaces native datalist, stable relative positioning) */
+.stv-group-field {
+  position: relative;
+  z-index: 25;
+}
+
+.stv-group-combobox {
+  position: relative;
+  width: 100%;
+}
+
+#stv-modal-backdrop .stv-modal input.stv-group-input {
+  padding-right: 32px;
+}
+
+.stv-group-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--stv-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease, transform 0.18s ease;
+}
+
+.stv-group-toggle:hover {
+  background: var(--stv-surface-hover);
+  color: var(--stv-text);
+}
+
+.stv-group-toggle svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  transition: transform 0.18s ease;
+}
+
+.stv-group-combobox.open .stv-group-toggle svg {
+  transform: rotate(180deg);
+}
+
+.stv-group-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  background: var(--stv-surface);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--stv-border-strong);
+  border-radius: 9px;
+  box-shadow: var(--stv-shadow);
+  padding: 4px;
+  z-index: 30;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stv-group-dropdown.open {
+  display: flex;
+}
+
+.stv-group-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 6px 6px 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--stv-text);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.stv-group-option:hover {
+  background: var(--stv-surface-hover);
+}
+
+.stv-group-option.active {
+  background: var(--stv-accent-soft);
+  color: var(--stv-accent);
+  font-weight: 600;
+}
+
+.stv-group-option-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stv-group-del-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--stv-text-muted);
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  padding: 0;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.stv-group-del-btn:hover {
+  opacity: 1;
+  background: rgba(214, 84, 76, 0.16);
+  color: #e05d55;
+}
+
+.stv-group-empty {
+  padding: 8px 9px;
+  font-size: 12px;
+  color: var(--stv-text-muted);
+  line-height: 1.4;
+}
+
 /* Floor Picker & Regex Sections — flex-shrink: 0 prevents clipping inside modal-body */
 .stv-section-box {
   border: 1px solid var(--stv-border);
@@ -407,6 +548,22 @@
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--stv-text);
+}
+
+.stv-section-subbar {
+  border-top: 1px solid var(--stv-border);
+}
+
+.stv-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.stv-inline-check input[type="checkbox"] {
+  accent-color: var(--stv-accent);
 }
 
 .stv-floor-tools {
@@ -553,10 +710,12 @@
   text-overflow: ellipsis;
 }
 
-/* Character Regex Preview List */
+/* Character & Preset Regex Preview List */
 .stv-regex-list {
   max-height: 116px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 7px 11px;
   display: flex;
   flex-direction: column;
@@ -574,6 +733,30 @@
 
 .stv-regex-row input[type="checkbox"] {
   accent-color: var(--stv-accent);
+  flex-shrink: 0;
+}
+
+.stv-rx-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stv-rx-group-tag {
+  flex-shrink: 0;
+  max-width: 42%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--stv-accent-soft);
+  border: 1px solid var(--stv-accent-border);
+  color: var(--stv-accent);
+  font-weight: 500;
 }
 
 .stv-regex-empty {
