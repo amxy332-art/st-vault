@@ -144,11 +144,25 @@ public class MainActivity extends Activity {
                 }
                 pendingFileCallback = filePathCallback;
                 try {
+                    boolean wantsImage = false;
+                    if (params != null && params.getAcceptTypes() != null) {
+                        for (String t : params.getAcceptTypes()) {
+                            if (t != null && t.trim().toLowerCase().startsWith("image/")) {
+                                wantsImage = true;
+                                break;
+                            }
+                        }
+                    }
+                    boolean allowMultiple = params == null
+                            || !wantsImage
+                            || params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+
                     Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType("*/*");
-                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                    startActivityForResult(Intent.createChooser(intent, "选择归档或备份文件"), REQ_FILE_CHOOSER);
+                    intent.setType(wantsImage ? "image/*" : "*/*");
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple);
+                    String title = wantsImage ? "选择背景图片" : "选择归档或备份文件";
+                    startActivityForResult(Intent.createChooser(intent, title), REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
                     pendingFileCallback = null;

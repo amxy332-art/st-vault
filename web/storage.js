@@ -73,6 +73,7 @@ function normalizeCharacter(charObj) {
     id,
     name,
     avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
+    note: typeof charObj?.note === 'string' ? charObj.note.trim() : '',
     pinned,
     pinnedAt,
     defaultGroupId: defaultGroup.id,
@@ -139,6 +140,7 @@ export function ensureCharacter(state, charName, avatar = '') {
       id,
       name: cleanName,
       avatar: avatar || '',
+      note: '',
       pinned: false,
       pinnedAt: 0,
       defaultGroupId: defGroup.id,
@@ -152,6 +154,14 @@ export function ensureCharacter(state, charName, avatar = '') {
     found.updatedAt = Date.now();
   }
   return found;
+}
+
+export function updateCharacterNote(state, characterId, noteText) {
+  const character = (state.characters || []).find(c => c.id === characterId);
+  if (!character) return null;
+  character.note = String(noteText || '').trim();
+  character.updatedAt = Date.now();
+  return character.note;
 }
 
 export function toggleCharacterPin(state, characterId) {
@@ -1089,6 +1099,7 @@ export function mergeVaultStates(current, incomingRaw) {
     } else {
       charIdRemap.set(incChar.id, targetChar.id);
       if (incChar.avatar && !targetChar.avatar) targetChar.avatar = incChar.avatar;
+      if (incChar.note && !targetChar.note) targetChar.note = incChar.note;
       if (incChar.pinned && !targetChar.pinned) {
         targetChar.pinned = true;
         targetChar.pinnedAt = incChar.pinnedAt || Date.now();

@@ -11,23 +11,33 @@ import {
 import { SANDBOX_SAMPLE_TEXT } from './presets.js';
 import {
   DEFAULT_GROUP_NAME,
+  DEFAULT_READER_STYLE,
   loadVaultState,
   saveVaultState,
+  saveReaderBgImage,
   downloadTextFile,
   shareBlobViaSystemSheet,
   parseArchiveFromContent,
   mergeVaultStates,
   replaceVaultStates,
   ensureCharacter,
+  updateCharacterNote,
+  toggleCharacterPin,
+  deleteCharacter,
   ensureCharacterGroup,
   createCharacterGroup,
   renameCharacterGroup,
   deleteCharacterGroup,
   moveArchive,
   mergeCharacterRegexRules,
+  mergeGlobalRegexRules,
   createRegexGroup,
   renameRegexGroup,
   deleteRegexGroup,
+  toggleRegexGroupEnabled,
+  isUngroupedRegexEnabled,
+  toggleUngroupedRegexEnabled,
+  isRuleGroupEnabled,
 } from './storage.js';
 
 let state = null;
@@ -40,6 +50,7 @@ let regexBindTab = 'global'; // 'global' | 'character'
 let regexSelectedCharId = null;
 let regexTabFilter = 'all';
 const collapsedRegexGroupIds = new Set();
+const collapsedQuickRegexGroupIds = new Set();
 
 let renderedFloorLimit = 60;
 let receiverOnline = false;
@@ -51,6 +62,8 @@ let inPageSearchQuery = '';
 let inPageMatchMarks = [];
 let inPageActiveIdx = -1;
 let currentVisibleFloor = 1;
+let currentFloorProgress = 0; // 0..100 inside current floor
+let isDraggingFloorSlider = false;
 let jumperExpanded = false;
 
 const $ = (id) => document.getElementById(id);
@@ -76,12 +89,514 @@ function syncOpsDrawerUi() {
   }
 }
 
-function applyReaderFontSize(px) {
-  const clamped = Math.min(24, Math.max(12, Number(px) || 15));
-  state.settings.readerFontSize = clamped;
-  document.documentElement.style.setProperty('--reader-font-size', `${clamped}px`);
+const FONT_FAMILY_MAP = {
+  serif: '"Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", Georgia, serif',
+  sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+  system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+};
+
+function getReaderStyle() {
+  const raw = state?.settings?.readerStyle || {};
+  const merged = Object.assign({}, DEFAULT_READER_STYLE, raw);
+  if (typeof raw.fontSize !== 'number' && typeof state?.settings?.readerFontSize === 'number') {
+    merged.fontSize = state.settings.readerFontSize;
+  }
+  return merged;
+}
+
+function syncIndependentBgLayer(layerEl, { bgImage, bgBrightness, bgBlur }) {
+  if (!layerEl) return;
+  const hasImg = Boolean(bgImage);
+  if (hasImg) {
+    layerEl.style.backgroundImage = `url("${bgImage}")`;
+    layerEl.style.filter = `brightness(${(bgBrightness / 100).toFixed(3)}) blur(${bgBlur}px)`;
+    layerEl.style.transform = bgBlur > 0 ? `scale(${(1 + bgBlur * 0.0045).toFixed(4)})` : 'none';
+  } else {
+    layerEl.style.backgroundImage = '';
+    layerEl.style.filter = bgBrightness !== 100 ? `brightness(${(bgBrightness / 100).toFixed(3)})` : 'none';
+    layerEl.style.transform = 'none';
+  }
+}
+
+function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined) {
+  const rs = overrideStyle ? Object.assign({}, DEFAULT_READER_STYLE, overrideStyle) : getReaderStyle();
+  const bgImage = overrideBgImage !== undefined ? (overrideBgImage || '') : (state?.readerBgImage || '');
+  rs.hasBgImage = Boolean(bgImage);
+
+  if (state?.settings) {
+    state.settings.readerStyle = rs;
+    state.settings.readerFontSize = rs.fontSize;
+  }
+
+  const root = document.documentElement.style;
+  const rawPad = Number(rs.pagePaddingX);
+  const fontSize = Math.min(26, Math.max(12, Number(rs.fontSize) || 16));
+  const lineHeight = Math.min(2.4, Math.max(1.4, Number(rs.lineHeight) || 1.85));
+  const paraSpacing = Math.min(2.0, Math.max(0.3, Number(rs.paraSpacing) || 0.95));
+  const pagePaddingX = Math.min(48, Math.max(4, Number.isFinite(rawPad) ? rawPad : 16));
+  const bgBrightness = Math.min(150, Math.max(20, Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100));
+  const bgBlur = Math.min(20, Math.max(0, Number.isFinite(Number(rs.bgBlur)) ? Number(rs.bgBlur) : 0));
+  const fontStack = FONT_FAMILY_MAP[rs.fontFamily] || FONT_FAMILY_MAP.serif;
+
+  rs.fontSize = fontSize;
+  rs.lineHeight = lineHeight;
+  rs.paraSpacing = paraSpacing;
+  rs.pagePaddingX = pagePaddingX;
+  rs.bgBrightness = bgBrightness;
+  rs.bgBlur = bgBlur;
+
+  root.setProperty('--reader-font-family', fontStack);
+  root.setProperty('--reader-font-size', `${fontSize}px`);
+  root.setProperty('--reader-line-height', String(lineHeight));
+  root.setProperty('--reader-para-gap', `${paraSpacing}em`);
+  root.setProperty('--reader-page-px', `${pagePaddingX}px`);
+
+  if (rs.bgColor) root.setProperty('--reader-bg-custom', rs.bgColor);
+  else root.removeProperty('--reader-bg-custom');
+
+  if (rs.textColor) root.setProperty('--reader-text-custom', rs.textColor);
+  else root.removeProperty('--reader-text-custom');
+
+  if (rs.quoteColor) root.setProperty('--reader-quote-custom', rs.quoteColor);
+  else root.removeProperty('--reader-quote-custom');
+
+  document.body.classList.toggle('reader-paper-texture', Boolean(rs.paperTexture));
+  document.body.classList.toggle('reader-has-bg-image', rs.hasBgImage);
+
+  // Apply brightness & blur ONLY to independent background layers (never foreground text!)
+  syncIndependentBgLayer($('reader-bg-layer'), { bgImage, bgBrightness, bgBlur });
+  syncIndependentBgLayer($('ap-preview-bg'), { bgImage, bgBrightness, bgBlur });
+
   const readout = $('reader-font-readout');
-  if (readout) readout.textContent = `${clamped}px`;
+  if (readout) readout.textContent = `${fontSize}px`;
+}
+
+function applyReaderFontSize(px) {
+  const clamped = Math.min(26, Math.max(12, Number(px) || 16));
+  const rs = getReaderStyle();
+  rs.fontSize = clamped;
+  applyReaderAppearance(rs);
+}
+
+async function readAndOptimizeBgImage(file) {
+  if (!file || !file.type || !file.type.startsWith('image/')) {
+    throw new Error('请选择有效的图片文件');
+  }
+  const rawDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+
+  // Preserve animated GIFs directly when within reasonable size
+  if (file.type === 'image/gif' && file.size <= 4.5 * 1024 * 1024) {
+    return rawDataUrl;
+  }
+
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('解码图片失败'));
+      el.src = rawDataUrl;
+    });
+
+    const maxEdge = 1920;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (!w || !h || (Math.max(w, h) <= maxEdge && file.size <= 900 * 1024)) {
+      return rawDataUrl;
+    }
+
+    const ratio = Math.min(1, maxEdge / Math.max(w, h));
+    const targetW = Math.max(1, Math.round(w * ratio));
+    const targetH = Math.max(1, Math.round(h * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.drawImage(img, 0, 0, targetW, targetH);
+
+    let out = canvas.toDataURL('image/webp', 0.85);
+    if (!out.startsWith('data:image/webp')) {
+      out = canvas.toDataURL('image/jpeg', 0.85);
+    }
+    return out;
+  } catch (_) {
+    return rawDataUrl;
+  }
+}
+
+function openReaderAppearanceModal() {
+  const initial = { ...getReaderStyle() };
+  const initialBgImage = state?.readerBgImage || '';
+  const draft = { ...initial };
+  let draftBgImage = initialBgImage;
+
+  const isLight = state?.settings?.theme === 'light';
+  const defBg = isLight ? '#f6f3ec' : '#1c222d';
+  const defText = isLight ? '#26231f' : '#d6dce4';
+  const defQuote = isLight ? '#9c3d38' : '#c97d76';
+
+  openModal({
+    title: '阅读外观可视化自定义',
+    bodyHtml: `
+      <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
+        支持本地上传自定义背景图（持久化存入本地数据库，离线/重启不丢失）或调节纯色纸纹；背景亮度与模糊度仅作用于底层背景图层，前景正文始终保持清晰锐利。
+      </p>
+      <div class="appearance-grid">
+        <div class="appearance-item full">
+          <div class="appearance-label-row">
+            <span>阅读背景 · 内置预设（含柔和纸质纹理）</span>
+            <span class="appearance-val">一键切换底纹</span>
+          </div>
+          <div class="appearance-preset-row">
+            <button type="button" class="appearance-preset-btn" data-bg-preset="paper">
+              <span class="appearance-preset-swatch" style="background:#f4efe4;"></span>
+              <span>纸质纹理（暖底）</span>
+            </button>
+            <button type="button" class="appearance-preset-btn" data-bg-preset="night">
+              <span class="appearance-preset-swatch" style="background:#1c222d;"></span>
+              <span>夜间护眼</span>
+            </button>
+            <button type="button" class="appearance-preset-btn" data-bg-preset="follow">
+              <span class="appearance-preset-swatch" style="background:linear-gradient(135deg,#f6f3ec 50%,#1c222d 50%);"></span>
+              <span>跟随主题</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="appearance-item full">
+          <div class="appearance-label-row">
+            <span>阅读背景 · 上传自定义背景图片（离线持久化）</span>
+            <span class="appearance-val" id="ap-bg-img-status">${draftBgImage ? '已启用自定义背景图' : '未设置（当前使用预设/纯色）'}</span>
+          </div>
+          <div class="appearance-bg-upload-row">
+            <div class="appearance-bg-info">
+              <div class="appearance-bg-thumb" id="ap-bg-thumb">${draftBgImage ? '' : '无图'}</div>
+              <span style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
+                存入本地 IndexedDB，重启 App 不丢失。亮度和模糊度仅作用于底层背景图层，前景正文始终清晰。
+              </span>
+            </div>
+            <div style="display:flex; gap:6px; flex-shrink:0;">
+              <input type="file" id="ap-bg-file-input" accept="image/*" style="display:none;" />
+              <button type="button" class="btn btn-sm btn-primary" id="ap-btn-upload-bg">选择背景图片</button>
+              <button type="button" class="btn btn-sm" id="ap-btn-clear-bg" ${draftBgImage ? '' : 'disabled'}>清除背景图</button>
+            </div>
+          </div>
+          <div class="appearance-bg-sliders">
+            <div>
+              <div class="appearance-label-row" style="margin-bottom:4px;">
+                <span>背景亮度</span>
+                <span class="appearance-val" id="ap-bg-bright-val">${draft.bgBrightness}%</span>
+              </div>
+              <input type="range" id="ap-bg-brightness" class="appearance-range" min="20" max="150" step="1" value="${draft.bgBrightness}" />
+            </div>
+            <div>
+              <div class="appearance-label-row" style="margin-bottom:4px;">
+                <span>背景模糊度</span>
+                <span class="appearance-val" id="ap-bg-blur-val">${draft.bgBlur}px</span>
+              </div>
+              <input type="range" id="ap-bg-blur" class="appearance-range" min="0" max="20" step="0.5" value="${draft.bgBlur}" />
+            </div>
+          </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>阅读背景 · 自定义纯色</span>
+            <button type="button" class="btn btn-sm" id="ap-bg-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-bg-color" class="appearance-color-input" value="${escapeHtml(draft.bgColor || defBg)}" />
+            <span class="appearance-val" id="ap-bg-val">${draft.bgColor ? escapeHtml(draft.bgColor) : '跟随主题默认'}</span>
+          </div>
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-top:2px;">
+            <input type="checkbox" id="ap-paper-tex" ${draft.paperTexture ? 'checked' : ''} />
+            <span>开启细微纸质纹理底纹</span>
+          </label>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文文字颜色</span>
+            <button type="button" class="btn btn-sm" id="ap-text-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-text-color" class="appearance-color-input" value="${escapeHtml(draft.textColor || defText)}" />
+            <span class="appearance-val" id="ap-text-val">${draft.textColor ? escapeHtml(draft.textColor) : '跟随主题默认'}</span>
+          </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>引号对话高亮色</span>
+            <button type="button" class="btn btn-sm" id="ap-quote-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
+          </div>
+          <div class="appearance-color-row">
+            <input type="color" id="ap-quote-color" class="appearance-color-input" value="${escapeHtml(draft.quoteColor || defQuote)}" />
+            <span class="appearance-val" id="ap-quote-val">${draft.quoteColor ? escapeHtml(draft.quoteColor) : '暗绯红 / 砖红默认'}</span>
+          </div>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文字体族</span>
+          </div>
+          <select id="ap-font-family" class="select-field" style="padding:6px 8px; font-size:12.5px;">
+            <option value="serif" ${draft.fontFamily === 'serif' ? 'selected' : ''}>纸质书衬线体 (Serif)</option>
+            <option value="sans" ${draft.fontFamily === 'sans' ? 'selected' : ''}>现代无衬线体 (Sans)</option>
+            <option value="system" ${draft.fontFamily === 'system' ? 'selected' : ''}>系统默认字体 (System)</option>
+          </select>
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文字号</span>
+            <span class="appearance-val" id="ap-size-val">${draft.fontSize}px</span>
+          </div>
+          <input type="range" id="ap-font-size" class="appearance-range" min="12" max="24" step="1" value="${draft.fontSize}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>行高 (Line Height)</span>
+            <span class="appearance-val" id="ap-lh-val">${Number(draft.lineHeight).toFixed(2)}</span>
+          </div>
+          <input type="range" id="ap-line-height" class="appearance-range" min="1.4" max="2.4" step="0.05" value="${draft.lineHeight}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>段落间距</span>
+            <span class="appearance-val" id="ap-para-val">${Number(draft.paraSpacing).toFixed(2)}em</span>
+          </div>
+          <input type="range" id="ap-para-spacing" class="appearance-range" min="0.3" max="2.0" step="0.05" value="${draft.paraSpacing}" />
+        </div>
+
+        <div class="appearance-item">
+          <div class="appearance-label-row">
+            <span>正文左右内边距</span>
+            <span class="appearance-val" id="ap-pad-val">${draft.pagePaddingX}px</span>
+          </div>
+          <input type="range" id="ap-page-pad" class="appearance-range" min="4" max="48" step="2" value="${draft.pagePaddingX}" />
+        </div>
+      </div>
+
+      <div class="appearance-preview-card">
+        <div class="appearance-preview-bg" id="ap-preview-bg" aria-hidden="true"></div>
+        <div class="appearance-preview-content">
+          <p>雨丝在旧书店的木格窗外轻轻滑落，台灯投下一圈克制而温润的光晕。</p>
+          <p><span class="pv-quote">“坐下喝杯热茶吧，这些记录我替你妥善收好了。”</span>她将那本线装册子轻轻推过桌沿。</p>
+        </div>
+      </div>
+    `,
+    footerButtons: [
+      {
+        label: '恢复默认纸质风',
+        onClick: async () => {
+          await saveReaderBgImage(state, '');
+          applyReaderAppearance({ ...DEFAULT_READER_STYLE }, '');
+          await saveVaultState(state);
+          closeModal();
+          showToast('已恢复默认纸质书阅读外观');
+        },
+      },
+      {
+        label: '取消',
+        onClick: () => {
+          applyReaderAppearance(initial, initialBgImage);
+          closeModal();
+        },
+      },
+      {
+        label: '保存外观设置',
+        className: 'btn-primary',
+        onClick: async () => {
+          await saveReaderBgImage(state, draftBgImage);
+          applyReaderAppearance(draft, draftBgImage);
+          await saveVaultState(state);
+          closeModal();
+          showToast('已保存阅读外观与背景设置');
+        },
+      },
+    ],
+  });
+
+  const syncBgThumbUi = () => {
+    const thumb = $('ap-bg-thumb');
+    const status = $('ap-bg-img-status');
+    const clearBtn = $('ap-btn-clear-bg');
+    if (thumb) {
+      if (draftBgImage) {
+        thumb.style.backgroundImage = `url("${draftBgImage}")`;
+        thumb.textContent = '';
+      } else {
+        thumb.style.backgroundImage = '';
+        thumb.textContent = '无图';
+      }
+    }
+    if (status) {
+      status.textContent = draftBgImage ? '已启用自定义背景图' : '未设置（当前使用纯色背景）';
+    }
+    if (clearBtn) {
+      clearBtn.disabled = !draftBgImage;
+    }
+  };
+
+  const syncLive = () => applyReaderAppearance(draft, draftBgImage);
+  syncBgThumbUi();
+  syncLive();
+
+  $('modal-body').querySelectorAll('[data-bg-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.bgPreset;
+      draftBgImage = '';
+      draft.hasBgImage = false;
+      draft.bgBrightness = 100;
+      draft.bgBlur = 0;
+      $('ap-bg-brightness').value = '100';
+      $('ap-bg-bright-val').textContent = '100%';
+      $('ap-bg-blur').value = '0';
+      $('ap-bg-blur-val').textContent = '0px';
+
+      if (preset === 'paper') {
+        draft.bgColor = '#f4efe4';
+        draft.textColor = '#2b2620';
+        draft.paperTexture = true;
+        $('ap-bg-color').value = '#f4efe4';
+        $('ap-bg-val').textContent = '#f4efe4';
+        $('ap-text-color').value = '#2b2620';
+        $('ap-text-val').textContent = '#2b2620';
+        $('ap-paper-tex').checked = true;
+      } else if (preset === 'night') {
+        draft.bgColor = '#1c222d';
+        draft.textColor = '#d6dce4';
+        draft.paperTexture = false;
+        $('ap-bg-color').value = '#1c222d';
+        $('ap-bg-val').textContent = '#1c222d';
+        $('ap-text-color').value = '#d6dce4';
+        $('ap-text-val').textContent = '#d6dce4';
+        $('ap-paper-tex').checked = false;
+      } else {
+        draft.bgColor = '';
+        draft.textColor = '';
+        draft.paperTexture = true;
+        $('ap-bg-color').value = defBg;
+        $('ap-bg-val').textContent = '跟随主题默认';
+        $('ap-text-color').value = defText;
+        $('ap-text-val').textContent = '跟随主题默认';
+        $('ap-paper-tex').checked = true;
+      }
+      syncBgThumbUi();
+      syncLive();
+    });
+  });
+
+  $('ap-btn-upload-bg').addEventListener('click', () => $('ap-bg-file-input').click());
+  $('ap-bg-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      draftBgImage = await readAndOptimizeBgImage(file);
+      draft.hasBgImage = true;
+      syncBgThumbUi();
+      syncLive();
+      showToast('已载入背景图预览，点击「保存外观设置」即可永久保存');
+    } catch (err) {
+      showToast(err.message || '图片加载失败');
+    }
+  });
+
+  $('ap-btn-clear-bg').addEventListener('click', () => {
+    draftBgImage = '';
+    draft.hasBgImage = false;
+    syncBgThumbUi();
+    syncLive();
+  });
+
+  $('ap-bg-brightness').addEventListener('input', (e) => {
+    draft.bgBrightness = Number(e.target.value);
+    $('ap-bg-bright-val').textContent = `${draft.bgBrightness}%`;
+    syncLive();
+  });
+
+  $('ap-bg-blur').addEventListener('input', (e) => {
+    draft.bgBlur = Number(e.target.value);
+    $('ap-bg-blur-val').textContent = `${draft.bgBlur}px`;
+    syncLive();
+  });
+
+  $('ap-bg-color').addEventListener('input', (e) => {
+    draft.bgColor = e.target.value;
+    $('ap-bg-val').textContent = draft.bgColor;
+    syncLive();
+  });
+  $('ap-bg-reset').addEventListener('click', () => {
+    draft.bgColor = '';
+    $('ap-bg-color').value = defBg;
+    $('ap-bg-val').textContent = '跟随主题默认';
+    syncLive();
+  });
+  $('ap-paper-tex').addEventListener('change', (e) => {
+    draft.paperTexture = e.target.checked;
+    syncLive();
+  });
+
+  $('ap-text-color').addEventListener('input', (e) => {
+    draft.textColor = e.target.value;
+    $('ap-text-val').textContent = draft.textColor;
+    syncLive();
+  });
+  $('ap-text-reset').addEventListener('click', () => {
+    draft.textColor = '';
+    $('ap-text-color').value = defText;
+    $('ap-text-val').textContent = '跟随主题默认';
+    syncLive();
+  });
+
+  $('ap-quote-color').addEventListener('input', (e) => {
+    draft.quoteColor = e.target.value;
+    $('ap-quote-val').textContent = draft.quoteColor;
+    syncLive();
+  });
+  $('ap-quote-reset').addEventListener('click', () => {
+    draft.quoteColor = '';
+    $('ap-quote-color').value = defQuote;
+    $('ap-quote-val').textContent = '暗绯红 / 砖红默认';
+    syncLive();
+  });
+
+  $('ap-font-family').addEventListener('change', (e) => {
+    draft.fontFamily = e.target.value;
+    syncLive();
+  });
+
+  $('ap-font-size').addEventListener('input', (e) => {
+    draft.fontSize = Number(e.target.value);
+    $('ap-size-val').textContent = `${draft.fontSize}px`;
+    syncLive();
+  });
+
+  $('ap-line-height').addEventListener('input', (e) => {
+    draft.lineHeight = Number(e.target.value);
+    $('ap-lh-val').textContent = draft.lineHeight.toFixed(2);
+    syncLive();
+  });
+
+  $('ap-para-spacing').addEventListener('input', (e) => {
+    draft.paraSpacing = Number(e.target.value);
+    $('ap-para-val').textContent = `${draft.paraSpacing.toFixed(2)}em`;
+    syncLive();
+  });
+
+  $('ap-page-pad').addEventListener('input', (e) => {
+    draft.pagePaddingX = Number(e.target.value);
+    $('ap-pad-val').textContent = `${draft.pagePaddingX}px`;
+    syncLive();
+  });
 }
 
 function setImmersiveMode(active) {
@@ -128,6 +643,34 @@ function openModal({ title, bodyHtml, footerButtons = [] }) {
 
 function closeModal() {
   $('modal-backdrop').classList.remove('open');
+}
+
+function openDangerConfirmModal({ title = '确认删除', message, confirmLabel = '确认删除', onConfirm, onCancel = null }) {
+  openModal({
+    title,
+    bodyHtml: `
+      <p style="margin:0; font-size:13.5px; line-height:1.65; color:var(--text-primary);">
+        ${escapeHtml(message)}
+      </p>
+    `,
+    footerButtons: [
+      {
+        label: '取消',
+        onClick: () => {
+          closeModal();
+          if (typeof onCancel === 'function') onCancel();
+        },
+      },
+      {
+        label: confirmLabel,
+        className: 'btn-danger',
+        onClick: async () => {
+          closeModal();
+          await onConfirm();
+        },
+      },
+    ],
+  });
 }
 
 /* -------------------- Theme & Navigation -------------------- */
@@ -190,6 +733,10 @@ function getEffectiveRulesForArchive(archive) {
   if (!archive) return globalRules;
   const charRules = getCharacterLocalRules(archive.characterId);
   return [...globalRules, ...charRules];
+}
+
+function getRunnableRulesForArchive(archive) {
+  return getEffectiveRulesForArchive(archive).filter(r => isRuleGroupEnabled(state, r));
 }
 
 function getCssForArchive(archive) {
@@ -282,12 +829,51 @@ function highlightPlainSnippet(rawText, query) {
   return `${prefix}${before}<mark class="search-hit-mark">${hit}</mark>${after}${suffix}`;
 }
 
+function openEditCharacterNoteModal(charObj) {
+  if (!charObj) return;
+  openModal({
+    title: `角色备注 · ${charObj.name}`,
+    bodyHtml: `
+      <div class="form-group" style="margin-bottom:4px;">
+        <label class="form-label" for="m-char-note-input">备注内容（留空保存即清空备注，支持在顶部搜索框按备注搜索）</label>
+        <textarea id="m-char-note-input" class="textarea-field" rows="4" placeholder="例如：主线完结 / 高冷学者 / 二周目待续...">${escapeHtml(charObj.note || '')}</textarea>
+      </div>
+    `,
+    footerButtons: [
+      ...(charObj.note ? [{
+        label: '清空备注',
+        className: 'btn-danger',
+        onClick: async () => {
+          updateCharacterNote(state, charObj.id, '');
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          showToast(`已清空「${charObj.name}」的备注`);
+        },
+      }] : []),
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存备注',
+        className: 'btn-primary',
+        onClick: async () => {
+          const val = $('m-char-note-input').value.trim();
+          updateCharacterNote(state, charObj.id, val);
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          showToast(val ? `已保存「${charObj.name}」的备注` : `已清空「${charObj.name}」的备注`);
+        },
+      },
+    ],
+  });
+}
+
 function renderArchiveList() {
   const container = $('archive-list-container');
   const charNavBar = $('char-nav-bar');
   const q = searchQuery.trim().toLowerCase();
 
-  // 1. Global Search Mode across Characters, Groups, Titles & Content (with hit snippets & jump-to-floor)
+  // 1. Global Search Mode across Characters, Notes, Groups, Titles & Content (with hit snippets & jump-to-floor)
   if (q) {
     charNavBar.style.display = 'none';
     const rawQuery = searchQuery.trim();
@@ -298,6 +884,7 @@ function renderArchiveList() {
       const groupName = getCharacterGroupName(charObj, a.groupId);
       const titleHit = (a.title || '').toLowerCase().includes(q);
       const charHit = (charObj?.name || a.charName || '').toLowerCase().includes(q);
+      const charNoteHit = (charObj?.note || '').toLowerCase().includes(q);
       const groupHit = groupName.toLowerCase().includes(q);
 
       const floorHits = [];
@@ -307,19 +894,43 @@ function renderArchiveList() {
         }
       });
 
-      if (titleHit || charHit || groupHit || floorHits.length > 0) {
-        results.push({ archive: a, charObj, groupName, floorHits });
+      if (titleHit || charHit || charNoteHit || groupHit || floorHits.length > 0) {
+        results.push({ archive: a, charObj, groupName, floorHits, charNoteHit });
       }
     }
 
-    if (results.length === 0) {
-      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>没有匹配的归档或正文内容</p></div>`;
+    // Also include characters whose note matches search even if they currently have 0 archives
+    const matchedCharOnly = (state.characters || []).filter(c =>
+      (c.note || '').toLowerCase().includes(q) &&
+      !results.some(r => r.charObj && r.charObj.id === c.id)
+    );
+
+    if (results.length === 0 && matchedCharOnly.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>没有匹配的归档、角色备注或正文内容</p></div>`;
       return;
     }
 
-    container.innerHTML = results.map(({ archive: a, charObj, groupName, floorHits }) => {
+    const charOnlyHtml = matchedCharOnly.map(c => `
+      <article class="st-char-card ${c.pinned ? 'is-pinned' : ''}" data-search-char-id="${escapeHtml(c.id)}">
+        <div class="char-avatar-square">
+          ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml((c.name || '角').trim().charAt(0))}
+        </div>
+        <div class="st-char-main">
+          <div class="st-char-name-row">
+            <h3 class="st-char-name">${highlightPlainSnippet(c.name, rawQuery)}</h3>
+            <span class="meta-tag" style="font-size:10.5px;">备注命中</span>
+          </div>
+          <div class="st-char-note">${highlightPlainSnippet(c.note, rawQuery)}</div>
+        </div>
+      </article>
+    `).join('');
+
+    const archiveResultsHtml = results.map(({ archive: a, charObj, groupName, floorHits, charNoteHit }) => {
       const selectedClass = a.id === currentArchiveId ? 'selected' : '';
       const firstHit = floorHits[0] || null;
+      const noteHitHtml = charNoteHit && charObj?.note
+        ? `<div class="search-hit-snippet">备注：${highlightPlainSnippet(charObj.note, rawQuery)}</div>`
+        : '';
       const snippetHtml = firstHit
         ? `<div class="search-hit-snippet"><span style="color:var(--accent); font-family:var(--font-mono);">#${firstHit.floorIdx + 1}</span> ${highlightPlainSnippet(firstHit.mes, rawQuery)}${floorHits.length > 1 ? ` <span style="color:var(--text-muted);">(共命中 ${floorHits.length} 楼)</span>` : ''}</div>`
         : '';
@@ -332,11 +943,22 @@ function renderArchiveList() {
               <span class="meta-tag">${escapeHtml(charObj?.name || a.charName || '未命名')} / ${escapeHtml(groupName)}</span>
               <span>${(a.messages || []).length} 楼</span>
             </div>
+            ${noteHitHtml}
             ${snippetHtml}
           </div>
         </article>
       `;
     }).join('');
+
+    container.innerHTML = charOnlyHtml + archiveResultsHtml;
+
+    container.querySelectorAll('[data-search-char-id]').forEach(card => {
+      card.addEventListener('click', () => {
+        searchQuery = '';
+        $('search-archives-input').value = '';
+        openCharacterGroupsView(card.dataset.searchCharId);
+      });
+    });
 
     container.querySelectorAll('[data-search-arch-id]').forEach(card => {
       card.addEventListener('click', () => {
@@ -371,7 +993,7 @@ function renderArchiveList() {
     selectedCharacterId = null;
   }
 
-  // 2. Level 1: Character List View
+  // 2. Level 1: Character List View (SillyTavern-inspired square avatar + note + multi-pin + delete with confirm)
   if (!selectedCharacterId) {
     charNavBar.style.display = 'none';
     if (!state.characters || state.characters.length === 0) {
@@ -379,27 +1001,80 @@ function renderArchiveList() {
       return;
     }
 
-    container.innerHTML = state.characters.map(c => {
+    const sortedCharacters = [...state.characters].sort((a, b) => {
+      const ap = Boolean(a.pinned);
+      const bp = Boolean(b.pinned);
+      if (ap !== bp) return bp ? 1 : -1;
+      if (ap && bp) return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+      return 0;
+    });
+
+    container.innerHTML = sortedCharacters.map(c => {
       const charArchives = state.archives.filter(a => a.characterId === c.id);
-      const customGroups = (c.groups || []).filter(g => !g.isDefault);
+      const totalGroups = Math.max(1, (c.groups || []).length);
       const localRxCount = getCharacterLocalRules(c.id).length;
       const initial = (c.name || '角').trim().charAt(0);
+      const isPinned = Boolean(c.pinned);
+      const noteText = String(c.note || '').trim();
 
       return `
-        <article class="archive-card" data-char-id="${escapeHtml(c.id)}">
-          <div class="avatar-circle">
+        <article class="st-char-card ${isPinned ? 'is-pinned' : ''}" data-char-id="${escapeHtml(c.id)}">
+          <div class="char-avatar-square">
             ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml(initial)}
           </div>
-          <div class="archive-card-body">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
-              <h3 class="archive-card-title" style="margin:0;">${escapeHtml(c.name)}</h3>
-              <span style="font-size:12px; color:var(--text-muted);">›</span>
+          <div class="st-char-main">
+            <div class="st-char-name-row">
+              <h3 class="st-char-name">${escapeHtml(c.name)}</h3>
+              ${isPinned ? '<span class="char-pin-badge">置顶</span>' : ''}
             </div>
-            <div class="archive-card-meta" style="margin-top:6px;">
-              <span class="meta-tag">${charArchives.length} 篇记录</span>
-              ${customGroups.length > 0 ? `<span>${customGroups.length} 个分组</span>` : ''}
-              ${localRxCount > 0 ? `<button type="button" class="icon-btn" data-jump-char-rx="${escapeHtml(c.id)}" style="padding:1px 6px; font-size:11px; color:var(--accent);" title="查看该角色的局部正则">局部正则 ${localRxCount}</button>` : ''}
+            ${noteText ? `<div class="st-char-note" title="${escapeHtml(noteText)}">${escapeHtml(noteText)}</div>` : ''}
+            <div class="st-char-stats">
+              <span>${charArchives.length} 篇记录</span>
+              <span class="stat-dot">·</span>
+              <span>${totalGroups} 个分组</span>
+              ${localRxCount > 0 ? `<button type="button" class="char-rx-link" data-jump-char-rx="${escapeHtml(c.id)}" title="查看该角色的局部正则">正则 ${localRxCount}</button>` : ''}
             </div>
+          </div>
+          <div class="st-char-actions">
+            <button
+              type="button"
+              class="char-action-btn note-btn ${noteText ? 'has-note' : ''}"
+              data-note-char="${escapeHtml(c.id)}"
+              title="${noteText ? '编辑角色备注' : '添加角色备注'}"
+              aria-label="编辑角色备注"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"/>
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="char-action-btn pin-btn ${isPinned ? 'active' : ''}"
+              data-pin-char="${escapeHtml(c.id)}"
+              title="${isPinned ? '取消置顶角色' : '置顶角色'}"
+              aria-label="${isPinned ? '取消置顶角色' : '置顶角色'}"
+            >
+              <svg viewBox="0 0 24 24" fill="${isPinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 17v5"/>
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z"/>
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="char-action-btn del-btn"
+              data-del-char="${escapeHtml(c.id)}"
+              title="删除该角色及其下所有记录"
+              aria-label="删除角色"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18"/>
+                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>
+                <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                <line x1="10" y1="11" x2="10" y2="17"/>
+                <line x1="14" y1="11" x2="14" y2="17"/>
+              </svg>
+            </button>
           </div>
         </article>
       `;
@@ -407,6 +1082,81 @@ function renderArchiveList() {
 
     container.querySelectorAll('[data-char-id]').forEach(card => {
       card.addEventListener('click', () => openCharacterGroupsView(card.dataset.charId));
+    });
+
+    container.querySelectorAll('[data-note-char]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ch = getCharacterById(btn.dataset.noteChar);
+        if (ch) openEditCharacterNoteModal(ch);
+      });
+    });
+
+    container.querySelectorAll('[data-pin-char]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const charId = btn.dataset.pinChar;
+        const ch = getCharacterById(charId);
+        if (!ch) return;
+        const nowPinned = toggleCharacterPin(state, charId);
+        await saveVaultState(state);
+        renderArchiveList();
+        showToast(nowPinned ? `已置顶角色「${ch.name}」` : `已取消置顶「${ch.name}」`);
+      });
+    });
+
+    container.querySelectorAll('[data-del-char]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ch = getCharacterById(btn.dataset.delChar);
+        if (!ch) return;
+        const charArchives = state.archives.filter(a => a.characterId === ch.id);
+        const totalFloors = charArchives.reduce((sum, a) => sum + (a.messages?.length || 0), 0);
+        const customGroupsCount = (ch.groups || []).filter(g => !g.isDefault).length;
+        const localRxCount = getCharacterLocalRules(ch.id).length;
+
+        const details = [`${charArchives.length} 篇聊天记录（共 ${totalFloors} 楼）`];
+        if (customGroupsCount > 0) details.push(`${customGroupsCount} 个自定义分组`);
+        if (localRxCount > 0) details.push(`${localRxCount} 条角色局部正则`);
+
+        openModal({
+          title: `确认删除角色「${ch.name}」？`,
+          bodyHtml: `
+            <div style="background:var(--danger-soft); border:1px solid hsla(4, 66%, 56%, 0.35); border-radius:var(--radius-md); padding:12px 14px; margin-bottom:10px;">
+              <div style="font-weight:650; color:var(--danger); margin-bottom:4px;">高危操作警示：将同步清理该角色下全部数据</div>
+              <div style="font-size:13px; line-height:1.6; color:var(--text-primary);">
+                确认删除角色 <strong>「${escapeHtml(ch.name)}」</strong> 吗？<br />
+                删除后将一并永久清理其下的 <strong>${escapeHtml(details.join('、'))}</strong>，此操作不可撤销！
+              </div>
+            </div>
+          `,
+          footerButtons: [
+            { label: '取消', onClick: closeModal },
+            {
+              label: '确认删除角色',
+              className: 'btn-danger',
+              onClick: async () => {
+                const res = deleteCharacter(state, ch.id);
+                if (selectedCharacterId === ch.id) {
+                  selectedCharacterId = null;
+                }
+                if (regexSelectedCharId === ch.id) {
+                  regexSelectedCharId = state.characters[0]?.id || null;
+                }
+                if (!state.archives.some(a => a.id === currentArchiveId)) {
+                  currentArchiveId = state.archives[0]?.id || null;
+                }
+                await saveVaultState(state);
+                closeModal();
+                renderArchiveList();
+                renderReader();
+                renderSyncStats();
+                showToast(`已删除角色「${ch.name}」及其下 ${res ? res.removedArchivesCount : 0} 篇记录`);
+              },
+            },
+          ],
+        });
+      });
     });
 
     container.querySelectorAll('[data-jump-char-rx]').forEach(btn => {
@@ -420,10 +1170,16 @@ function renderArchiveList() {
     return;
   }
 
-  // 3. Level 2: Inside Character -> Default Group (directly expanded) + Custom Collapsible Groups
+  // 3. Level 2: Inside Character -> All groups (including Default Group) are collapsible; Default Group starts expanded
   const charObj = getCharacterById(selectedCharacterId);
   charNavBar.style.display = 'flex';
   $('char-nav-title').textContent = charObj.name;
+  const noteBtnEl = $('btn-edit-char-note');
+  if (noteBtnEl) {
+    noteBtnEl.title = charObj.note ? `备注：${charObj.note}` : '新增或编辑当前角色备注';
+    noteBtnEl.classList.toggle('btn-toggle', Boolean(charObj.note));
+    noteBtnEl.classList.toggle('on', Boolean(charObj.note));
+  }
 
   const charArchives = state.archives.filter(a => a.characterId === charObj.id);
   const orderedGroups = [...(charObj.groups || [])].sort((a, b) => {
@@ -434,7 +1190,7 @@ function renderArchiveList() {
 
   container.innerHTML = orderedGroups.map(g => {
     const groupArchives = charArchives.filter(a => a.groupId === g.id);
-    const isCollapsed = !g.isDefault && collapsedArchiveGroupIds.has(g.id);
+    const isCollapsed = collapsedArchiveGroupIds.has(g.id);
     const caret = isCollapsed ? '▸' : '▾';
 
     return `
@@ -450,7 +1206,7 @@ function renderArchiveList() {
               <button type="button" class="icon-btn" data-rename-grp="${escapeHtml(g.id)}" title="重命名分组">改名</button>
               <button type="button" class="icon-btn" data-del-grp="${escapeHtml(g.id)}" title="删除分组（记录自动移回默认分组）" style="color:var(--danger);">删</button>
             </div>
-          ` : `<span style="font-size:11px; color:var(--accent);">默认展开</span>`}
+          ` : ''}
         </div>
         <div class="group-section-body">
           ${groupArchives.length > 0
@@ -464,7 +1220,6 @@ function renderArchiveList() {
 
   container.querySelectorAll('[data-toggle-grp]').forEach(head => {
     head.addEventListener('click', () => {
-      if (head.dataset.isDefault === '1') return;
       const gid = head.dataset.toggleGrp;
       if (collapsedArchiveGroupIds.has(gid)) {
         collapsedArchiveGroupIds.delete(gid);
@@ -484,14 +1239,21 @@ function renderArchiveList() {
   });
 
   container.querySelectorAll('[data-del-grp]').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
+    btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const g = charObj.groups.find(x => x.id === btn.dataset.delGrp);
       if (!g) return;
-      deleteCharacterGroup(state, charObj.id, g.id);
-      await saveVaultState(state);
-      renderArchiveList();
-      showToast(`已删除分组「${g.name}」，其下记录已移回默认分组`);
+      openDangerConfirmModal({
+        title: '确认删除归档分组？',
+        message: `确认删除角色「${charObj.name}」下的分组「${g.name}」吗？该分组下的记录会自动保留并移回「${DEFAULT_GROUP_NAME}」。`,
+        confirmLabel: '确认删除分组',
+        onConfirm: async () => {
+          deleteCharacterGroup(state, charObj.id, g.id);
+          await saveVaultState(state);
+          renderArchiveList();
+          showToast(`已删除分组「${g.name}」，其下记录已移回默认分组`);
+        },
+      });
     });
   });
 
@@ -539,17 +1301,18 @@ function renderReader() {
   $('reader-doc-title').textContent = archive.title;
   $('reader-doc-subtitle').textContent = `${charObj?.name || archive.charName || '角色'} / ${groupName} · {{user}}: ${archive.userName || 'User'} · ${msgs.length} 楼 / ${totalChars.toLocaleString()} 字`;
 
-  const allRules = getEffectiveRulesForArchive(archive);
+  const allRules = getRunnableRulesForArchive(archive);
   const charLocalRules = getCharacterLocalRules(archive.characterId);
   const activeSurfaceCount = allRules.filter(r => r.enabled && r.mode === 'surface').length;
   const activeDirectCount = allRules.filter(r => r.enabled && r.mode === 'direct').length;
+  const activeCharLocalCount = charLocalRules.filter(r => r.enabled && isRuleGroupEnabled(state, r)).length;
 
   $('reader-pipeline-badges').innerHTML = `
     <span class="badge ${state.settings.surfaceEnabled ? 'badge-surface' : ''}">
       表面处理: ${state.settings.surfaceEnabled ? `生效中 (${activeSurfaceCount} 条)` : '已暂停（显示原稿）'}
     </span>
     <span class="badge badge-direct">直接处理: ${activeDirectCount} 条</span>
-    <span class="badge">角色局部正则: ${charLocalRules.filter(r => r.enabled).length}/${charLocalRules.length} 条</span>
+    <span class="badge">角色局部正则: ${activeCharLocalCount}/${charLocalRules.length} 条</span>
   `;
 
   const { themeId, globalCss, archiveCss } = getCssForArchive(archive);
@@ -649,12 +1412,20 @@ function renderReader() {
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
-          archive.messages.splice(idx, 1);
-          archive.updatedAt = Date.now();
-          await saveVaultState(state);
-          renderArchiveList();
-          renderReader();
-          showToast(`已删除第 #${idx + 1} 楼`);
+          const speakerName = floor.name || (floor.is_user ? archive.userName : archive.charName) || '未命名';
+          openDangerConfirmModal({
+            title: '确认删除该楼层？',
+            message: `确认删除第 #${idx + 1} 楼（${speakerName}）吗？删除后无法恢复。`,
+            confirmLabel: '确认删除',
+            onConfirm: async () => {
+              archive.messages.splice(idx, 1);
+              archive.updatedAt = Date.now();
+              await saveVaultState(state);
+              renderArchiveList();
+              renderReader();
+              showToast(`已删除第 #${idx + 1} 楼`);
+            },
+          });
         }
       });
     });
@@ -691,7 +1462,70 @@ function renderReader() {
   syncFloorJumperUi(msgs.length);
 }
 
-/* -------------------- Feature 1: Reader Quick Active Regex Panel -------------------- */
+/* -------------------- Feature 1: Reader Quick Active Regex Panel (Grouped + Whole-Group Toggle) -------------------- */
+function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
+  const isChar = r.bindType === 'character';
+  const isSurface = r.mode !== 'direct';
+  const isEditing = editingRuleId === r.id;
+
+  const editFormHtml = isEditing ? `
+    <div class="quick-rx-edit-box">
+      <div class="grid-2">
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">规则名称</label>
+          <input type="text" id="qrx-name" class="input-field" value="${escapeHtml(r.name)}" />
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">处理方式 / 作用对象</label>
+          <div style="display:flex; gap:6px;">
+            <select id="qrx-mode" class="select-field">
+              <option value="surface" ${isSurface ? 'selected' : ''}>表面处理</option>
+              <option value="direct" ${!isSurface ? 'selected' : ''}>直接处理</option>
+            </select>
+            <select id="qrx-scope" class="select-field">
+              <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI</option>
+              <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户</option>
+              <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label class="form-label">查找正则</label>
+        <input type="text" id="qrx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label class="form-label">替换为</label>
+        <textarea id="qrx-replace" class="textarea-field code-editor" rows="3">${escapeHtml(r.replaceString)}</textarea>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:6px;">
+        <button type="button" class="btn btn-sm" id="qrx-cancel-edit">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="qrx-save-edit" data-save-id="${escapeHtml(r.id)}">保存并刷新阅读</button>
+      </div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
+      <div class="quick-rx-top">
+        <div class="quick-rx-info">
+          <div class="rule-title-row" style="margin-bottom:3px;">
+            <span class="rule-name">${escapeHtml(r.name)}</span>
+            <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
+            <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
+          </div>
+          <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+        </div>
+        <div class="quick-rx-actions">
+          <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
+          <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
+        </div>
+      </div>
+      ${editFormHtml}
+    </div>
+  `;
+}
+
 function openQuickActiveRegexModal(editingRuleId = null) {
   const archive = getCurrentArchive();
   if (!archive) {
@@ -703,70 +1537,96 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   const effectiveRules = getEffectiveRulesForArchive(archive);
   const scopeLabel = { all: '全部楼层', ai: '仅 AI', user: '仅用户' };
 
-  const cardsHtml = effectiveRules.length === 0
-    ? `<div class="empty-state" style="padding:20px;"><p>当前记录暂无任何全局或角色局部正则。</p></div>`
-    : effectiveRules.map(r => {
-        const isChar = r.bindType === 'character';
-        const isSurface = r.mode !== 'direct';
-        const isEditing = editingRuleId === r.id;
+  // Build grouped sections matching Regex Studio (Character Local groups + ungrouped, then Global groups + ungrouped)
+  const sections = [];
 
-        const editFormHtml = isEditing ? `
-          <div class="quick-rx-edit-box">
-            <div class="grid-2">
-              <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">规则名称</label>
-                <input type="text" id="qrx-name" class="input-field" value="${escapeHtml(r.name)}" />
-              </div>
-              <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">处理方式 / 作用对象</label>
-                <div style="display:flex; gap:6px;">
-                  <select id="qrx-mode" class="select-field">
-                    <option value="surface" ${isSurface ? 'selected' : ''}>表面处理</option>
-                    <option value="direct" ${!isSurface ? 'selected' : ''}>直接处理</option>
-                  </select>
-                  <select id="qrx-scope" class="select-field">
-                    <option value="ai" ${r.scope === 'ai' ? 'selected' : ''}>仅 AI</option>
-                    <option value="user" ${r.scope === 'user' ? 'selected' : ''}>仅用户</option>
-                    <option value="all" ${r.scope === 'all' ? 'selected' : ''}>全部</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">查找正则</label>
-              <input type="text" id="qrx-find" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(r.findRegex)}" />
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">替换为</label>
-              <textarea id="qrx-replace" class="textarea-field code-editor" rows="3">${escapeHtml(r.replaceString)}</textarea>
-            </div>
-            <div style="display:flex; justify-content:flex-end; gap:6px;">
-              <button type="button" class="btn btn-sm" id="qrx-cancel-edit">取消</button>
-              <button type="button" class="btn btn-sm btn-primary" id="qrx-save-edit" data-save-id="${escapeHtml(r.id)}">保存并刷新阅读</button>
-            </div>
-          </div>
-        ` : '';
+  const appendScopeSections = (bindType, characterId, badgeText, isCharScope) => {
+    const scopeRules = effectiveRules.filter(r =>
+      isCharScope
+        ? (r.bindType === 'character' && r.characterId === characterId)
+        : (r.bindType !== 'character')
+    );
+    if (scopeRules.length === 0) return;
+
+    const groups = getScopedRegexGroups(bindType, characterId);
+    const validGroupIds = new Set(groups.map(g => g.id));
+
+    for (const g of groups) {
+      const gRules = scopeRules.filter(r => r.groupId === g.id);
+      if (gRules.length === 0) continue;
+      sections.push({
+        key: `qgrp_${g.id}`,
+        groupId: g.id,
+        bindType,
+        characterId,
+        isUngrouped: false,
+        groupEnabled: g.enabled !== false,
+        title: g.name,
+        badgeText,
+        isCharScope,
+        rules: gRules,
+      });
+    }
+
+    const ungrouped = scopeRules.filter(r => !r.groupId || !validGroupIds.has(r.groupId));
+    if (ungrouped.length > 0) {
+      sections.push({
+        key: `qgrp_ungrouped_${bindType}_${characterId || 'global'}`,
+        groupId: null,
+        bindType,
+        characterId,
+        isUngrouped: true,
+        groupEnabled: isUngroupedRegexEnabled(state, bindType, characterId),
+        title: '未分组',
+        badgeText,
+        isCharScope,
+        rules: ungrouped,
+      });
+    }
+  };
+
+  if (archive.characterId) {
+    appendScopeSections('character', archive.characterId, `角色局部 · ${charObj?.name || ''}`, true);
+  }
+  appendScopeSections('global', null, '全局正则', false);
+
+  const groupedHtml = sections.length === 0
+    ? `<div class="empty-state" style="padding:20px;"><p>当前记录暂无任何全局或角色局部正则。</p></div>`
+    : sections.map(sec => {
+        const isCollapsed = collapsedQuickRegexGroupIds.has(sec.key);
+        const enabledCount = sec.rules.filter(r => r.enabled).length;
+        const groupOn = sec.groupEnabled !== false;
+        const countLabel = groupOn
+          ? `(已开 ${enabledCount}/${sec.rules.length})`
+          : `(保留 ${enabledCount}/${sec.rules.length} 条原状态)`;
 
         return `
-          <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
-            <div class="quick-rx-top">
-              <div style="min-width:0; flex:1;">
-                <div class="rule-title-row" style="margin-bottom:3px;">
-                  <span class="rule-name">${escapeHtml(r.name)}</span>
-                  <span class="badge" style="${isChar ? 'color:var(--accent); border-color:hsla(28,70%,56%,0.4);' : ''}">
-                    ${isChar ? `角色局部 · ${escapeHtml(charObj?.name || '')}` : '全局正则'}
-                  </span>
-                  <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
-                  <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
-                </div>
-                <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
+          <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''} ${groupOn ? '' : 'group-disabled'}" style="margin-bottom:10px;">
+            <div class="regex-group-head" data-qrx-grp-collapse="${escapeHtml(sec.key)}">
+              <div class="group-section-title" style="flex-wrap:wrap;">
+                <span>${isCollapsed ? '▸' : '▾'}</span>
+                <span>${escapeHtml(sec.title)}</span>
+                <span class="badge" style="${sec.isCharScope ? 'color:var(--accent); border-color:rgba(192,123,90,0.4);' : ''}">
+                  ${escapeHtml(sec.badgeText)}
+                </span>
+                ${groupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+                <span style="color:var(--text-muted); font-weight:400;">${countLabel}</span>
               </div>
-              <div style="display:flex; gap:5px; flex-shrink:0;">
-                <button type="button" class="btn btn-sm" data-qrx-edit="${escapeHtml(r.id)}">${isEditing ? '收起' : '编辑'}</button>
-                <button type="button" class="btn btn-sm ${r.enabled ? 'btn-toggle on' : ''}" data-qrx-toggle="${escapeHtml(r.id)}">${r.enabled ? '开' : '关'}</button>
+              <div class="regex-group-head-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm ${groupOn ? 'btn-toggle on' : ''}"
+                  ${sec.isUngrouped
+                    ? `data-qrx-ungrouped-master="1" data-qrx-bind="${escapeHtml(sec.bindType)}" data-qrx-char="${escapeHtml(sec.characterId || '')}"`
+                    : `data-qrx-grp-master="${escapeHtml(sec.groupId)}"`}
+                  data-qrx-grp-title="${escapeHtml(sec.title)}"
+                  title="非破坏性整组总闸：关闭时保留组内每条正则各自的开关状态，重新开启后按原状态恢复"
+                >总闸: ${groupOn ? '开' : '关'}</button>
               </div>
             </div>
-            ${editFormHtml}
+            <div class="regex-group-body" style="padding:8px;">
+              ${sec.rules.map(r => buildQuickRegexCardHtml(r, { charName: charObj?.name || '', scopeLabel, editingRuleId })).join('')}
+            </div>
           </div>
         `;
       }).join('');
@@ -775,9 +1635,9 @@ function openQuickActiveRegexModal(editingRuleId = null) {
     title: `当前记录生效正则（共 ${effectiveRules.length} 条）`,
     bodyHtml: `
       <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
-        修改开关或编辑保存后将<strong>立即刷新当前阅读页面</strong>渲染效果。
+        按分组归类展示；分组<strong>总闸</strong>为非破坏性开关（关闭时保留每条正则原勾选状态，重开即恢复），修改后<strong>立即刷新阅读渲染</strong>。
       </p>
-      <div>${cardsHtml}</div>
+      <div>${groupedHtml}</div>
     `,
     footerButtons: [
       {
@@ -792,6 +1652,47 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   });
 
   const body = $('modal-body');
+
+  body.querySelectorAll('[data-qrx-grp-collapse]').forEach(head => {
+    head.addEventListener('click', () => {
+      const k = head.dataset.qrxGrpCollapse;
+      if (collapsedQuickRegexGroupIds.has(k)) collapsedQuickRegexGroupIds.delete(k);
+      else collapsedQuickRegexGroupIds.add(k);
+      openQuickActiveRegexModal(editingRuleId);
+    });
+  });
+
+  body.querySelectorAll('[data-qrx-grp-master]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const gid = btn.dataset.qrxGrpMaster;
+      const gTitle = btn.dataset.qrxGrpTitle || '分组';
+      const nowOn = toggleRegexGroupEnabled(state, gid);
+      if (nowOn === null) return;
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(editingRuleId);
+      showToast(nowOn
+        ? `已开启「${gTitle}」总闸（已按各条正则原状态恢复生效）`
+        : `已关闭「${gTitle}」总闸（已保留组内各条正则原开关状态）`);
+    });
+  });
+
+  body.querySelectorAll('[data-qrx-ungrouped-master]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const bType = btn.dataset.qrxBind || 'global';
+      const cId = btn.dataset.qrxChar || null;
+      const nowOn = toggleUngroupedRegexEnabled(state, bType, cId);
+      await saveVaultState(state);
+      renderReader();
+      openQuickActiveRegexModal(editingRuleId);
+      showToast(nowOn
+        ? '已开启「未分组」总闸（已按各条正则原状态恢复生效）'
+        : '已关闭「未分组」总闸（已保留组内各条正则原开关状态）');
+    });
+  });
+
   body.querySelectorAll('[data-qrx-toggle]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const rule = state.regexRules.find(x => x.id === btn.dataset.qrxToggle);
@@ -838,11 +1739,40 @@ function openQuickActiveRegexModal(editingRuleId = null) {
   }
 }
 
-/* -------------------- Feature 2: Collapsible Floor Jumper Widget -------------------- */
+/* -------------------- Feature 2: Collapsible Floor Jumper + In-Floor Progress Bar (0%-100%) -------------------- */
+function getFloorScrollBounds(floorOneBased) {
+  const scrollBox = $('reader-scroll-container');
+  const card = $('reader-stream')?.querySelector(`.floor-card[data-floor-idx="${floorOneBased - 1}"]`);
+  if (!scrollBox || !card) return null;
+
+  const boxRect = scrollBox.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const cardTopInScroll = scrollBox.scrollTop + (cardRect.top - boxRect.top);
+  const cardHeight = card.offsetHeight;
+  const viewH = scrollBox.clientHeight;
+  const maxContainerScroll = Math.max(0, scrollBox.scrollHeight - viewH);
+
+  const startTop = Math.min(maxContainerScroll, Math.max(0, cardTopInScroll - 12));
+  const rawSpan = cardHeight > viewH ? (cardHeight - viewH + 24) : Math.max(1, cardHeight);
+  const endTop = Math.min(maxContainerScroll, startTop + rawSpan);
+  const span = Math.max(0, endTop - startTop);
+
+  return { scrollBox, startTop, endTop, span };
+}
+
+function updateDragBadgeUi(pct) {
+  const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+  const badge = $('floor-jumper-drag-badge');
+  if (badge) {
+    badge.textContent = `${Math.round(clamped)}%`;
+    badge.style.left = `${clamped}%`;
+  }
+}
+
 function syncFloorJumperUi(totalFloors) {
   const widget = $('floor-jumper-widget');
   if (!widget) return;
-  if (!totalFloors || totalFloors <= 1) {
+  if (!totalFloors || totalFloors < 1) {
     widget.style.display = 'none';
     return;
   }
@@ -850,13 +1780,30 @@ function syncFloorJumperUi(totalFloors) {
   widget.classList.toggle('expanded', jumperExpanded);
 
   currentVisibleFloor = Math.min(Math.max(1, currentVisibleFloor), totalFloors);
-  const slider = $('floor-jumper-slider');
-  slider.min = '1';
-  slider.max = String(totalFloors);
-  slider.value = String(currentVisibleFloor);
+  const pct = Math.min(100, Math.max(0, currentFloorProgress));
 
-  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${totalFloors}`;
+  const slider = $('floor-jumper-slider');
+  if (slider && !isDraggingFloorSlider) {
+    slider.value = String(Math.round(pct * 2) / 2);
+  }
+  updateDragBadgeUi(pct);
+
+  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${totalFloors} · ${Math.round(pct)}%`;
   $('floor-jumper-fab-label').textContent = `#${currentVisibleFloor}/${totalFloors}`;
+}
+
+function scrollCurrentFloorByPercent(pct) {
+  const archive = getCurrentArchive();
+  if (!archive || !archive.messages || archive.messages.length === 0) return;
+  const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+  currentFloorProgress = clamped;
+
+  const bounds = getFloorScrollBounds(currentVisibleFloor);
+  if (bounds) {
+    bounds.scrollBox.scrollTop = bounds.startTop + bounds.span * (clamped / 100);
+  }
+  updateDragBadgeUi(clamped);
+  $('floor-jumper-readout').textContent = `#${currentVisibleFloor} / ${archive.messages.length} · ${Math.round(clamped)}%`;
 }
 
 function jumpToFloor(targetOneBased, { instant = false } = {}) {
@@ -866,6 +1813,7 @@ function jumpToFloor(targetOneBased, { instant = false } = {}) {
   const total = archive.messages.length;
   const clamped = Math.min(Math.max(1, Math.round(targetOneBased)), total);
   currentVisibleFloor = clamped;
+  currentFloorProgress = 0;
 
   // Auto-expand lazy renderedFloorLimit if jumping past loaded chunk
   if (clamped > renderedFloorLimit) {
@@ -875,16 +1823,17 @@ function jumpToFloor(targetOneBased, { instant = false } = {}) {
 
   const targetEl = $('reader-stream').querySelector(`[data-floor-idx="${clamped - 1}"]`);
   if (targetEl) {
-    targetEl.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
+    targetEl.scrollIntoView({ behavior: instant ? 'instant' : 'smooth', block: 'start' });
   }
   syncFloorJumperUi(total);
 }
 
 function detectVisibleFloorOnScroll() {
+  if (isDraggingFloorSlider) return;
   const archive = getCurrentArchive();
-  if (!archive || !archive.messages || archive.messages.length <= 1) return;
+  if (!archive || !archive.messages || archive.messages.length < 1) return;
   const scrollBox = $('reader-scroll-container');
-  const boxTop = scrollBox.getBoundingClientRect().top + 24;
+  const boxTop = scrollBox.getBoundingClientRect().top + 28;
   const cards = $('reader-stream').querySelectorAll('.floor-card[data-floor-idx]');
   let bestFloor = 1;
   for (const card of cards) {
@@ -895,13 +1844,18 @@ function detectVisibleFloorOnScroll() {
       break;
     }
   }
-  if (bestFloor !== currentVisibleFloor) {
-    currentVisibleFloor = bestFloor;
-    syncFloorJumperUi(archive.messages.length);
+  currentVisibleFloor = bestFloor;
+
+  const bounds = getFloorScrollBounds(bestFloor);
+  if (bounds && bounds.span > 0) {
+    currentFloorProgress = Math.min(100, Math.max(0, ((bounds.scrollBox.scrollTop - bounds.startTop) / bounds.span) * 100));
+  } else {
+    currentFloorProgress = 0;
   }
+  syncFloorJumperUi(archive.messages.length);
 }
 
-/* -------------------- Feature 3: In-Page Text Search & Highlight -------------------- */
+/* -------------------- Feature 3: In-Page Text Search & Highlight (Instant Jump) -------------------- */
 function updateInPageCountUi() {
   const el = $('inpage-search-count');
   if (!el) return;
@@ -929,7 +1883,7 @@ function activateInPageMatch(index, { scroll = true } = {}) {
       parent = parent.parentElement;
     }
     if (scroll) {
-      activeMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      activeMark.scrollIntoView({ behavior: 'instant', block: 'center' });
     }
   }
   updateInPageCountUi();
@@ -961,7 +1915,7 @@ function closeInPageSearch() {
 
 /* -------------------- Direct Regex Permanent Execution -------------------- */
 function runDirectRegexOnArchive(archive, { silent = false } = {}) {
-  const allRules = getEffectiveRulesForArchive(archive);
+  const allRules = getRunnableRulesForArchive(archive);
   const directRules = allRules.filter(r => r.enabled && r.mode === 'direct');
   if (directRules.length === 0) {
     if (!silent) showToast('当前没有已启用的【直接处理】正则规则，请先在正则页启用或创建');
@@ -1129,13 +2083,14 @@ function openNewArchiveModal() {
   const charDatalist = (state.characters || [])
     .map(c => `<option value="${escapeHtml(c.name)}"></option>`)
     .join('');
+  const suggestedTitle = `${activeChar?.name || '新建归档'} · ${new Date().toLocaleDateString('zh-CN')}`;
 
   openModal({
     title: '新建归档记录',
     bodyHtml: `
       <div class="form-group">
-        <label class="form-label">记录标题</label>
-        <input type="text" id="m-new-title" class="input-field" placeholder="例如：第三章支线存档" />
+        <label class="form-label">记录标题（留空则自动使用建议名称）</label>
+        <input type="text" id="m-new-title" class="input-field" value="" placeholder="${escapeHtml(suggestedTitle)}" />
       </div>
       <div class="grid-2">
         <div class="form-group">
@@ -1163,8 +2118,9 @@ function openNewArchiveModal() {
         label: '创建归档',
         className: 'btn-primary',
         onClick: async () => {
-          const title = $('m-new-title').value.trim() || '新建归档记录';
           const charName = $('m-new-char').value.trim() || '未命名角色';
+          const fallbackTitle = `${charName} · ${new Date().toLocaleDateString('zh-CN')}`;
+          const title = $('m-new-title').value.trim() || fallbackTitle;
           const groupName = $('m-new-group').value.trim();
           const userName = $('m-new-user').value.trim() || 'User';
           const firstContent = $('m-new-content').value;
@@ -1231,8 +2187,8 @@ function openArchiveSettingsModal(archive) {
     title: '记录重命名、移动位置与专属设置',
     bodyHtml: `
       <div class="form-group">
-        <label class="form-label">记录名称</label>
-        <input type="text" id="m-doc-title" class="input-field" value="${escapeHtml(archive.title)}" />
+        <label class="form-label">记录名称（留空保持当前名称）</label>
+        <input type="text" id="m-doc-title" class="input-field" value="" placeholder="${escapeHtml(archive.title)}" />
       </div>
       <div class="grid-2">
         <div class="form-group">
@@ -1337,15 +2293,21 @@ function openArchiveSettingsModal(archive) {
     showToast('已导出纯文本文件');
   });
 
-  $('m-btn-delete-doc').addEventListener('click', async () => {
-    state.archives = state.archives.filter(a => a.id !== archive.id);
-    currentArchiveId = state.archives[0]?.id || null;
-    await saveVaultState(state);
-    closeModal();
-    $('view-library').setAttribute('data-mobile-detail', 'false');
-    renderArchiveList();
-    renderReader();
-    showToast('已删除该篇归档');
+  $('m-btn-delete-doc').addEventListener('click', () => {
+    openDangerConfirmModal({
+      title: '确认删除整篇归档？',
+      message: `确认删除整篇归档「${archive.title}」（共 ${(archive.messages || []).length} 楼）吗？删除后无法恢复。`,
+      confirmLabel: '确认删除归档',
+      onConfirm: async () => {
+        state.archives = state.archives.filter(a => a.id !== archive.id);
+        currentArchiveId = state.archives[0]?.id || null;
+        await saveVaultState(state);
+        $('view-library').setAttribute('data-mobile-detail', 'false');
+        renderArchiveList();
+        renderReader();
+        showToast('已删除该篇归档');
+      },
+    });
   });
 }
 
@@ -1459,15 +2421,29 @@ function renderRegexList() {
   for (const g of groups) {
     const gRules = scopedRules.filter(r => r.groupId === g.id);
     const isCollapsed = collapsedRegexGroupIds.has(g.id);
+    const enabledCount = gRules.filter(r => r.enabled).length;
+    const groupOn = g.enabled !== false;
+    const countLabel = groupOn
+      ? `(已开 ${enabledCount}/${gRules.length})`
+      : `(保留 ${enabledCount}/${gRules.length} 条原状态)`;
+
     html += `
-      <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''}" data-rgrp-id="${escapeHtml(g.id)}">
+      <div class="regex-group-block ${isCollapsed ? 'collapsed' : ''} ${groupOn ? '' : 'group-disabled'}" data-rgrp-id="${escapeHtml(g.id)}">
         <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(g.id)}">
-          <div class="group-section-title">
+          <div class="group-section-title" style="flex-wrap:wrap;">
             <span>${isCollapsed ? '▸' : '▾'}</span>
             <span>${escapeHtml(g.name)}</span>
-            <span style="color:var(--text-muted); font-weight:400;">(${gRules.length} 条)</span>
+            ${groupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+            <span style="color:var(--text-muted); font-weight:400;">${countLabel}</span>
           </div>
-          <div style="display:flex; gap:4px;">
+          <div class="regex-group-head-actions">
+            <button
+              type="button"
+              class="btn btn-sm ${groupOn ? 'btn-toggle on' : ''}"
+              data-master-rgrp-id="${escapeHtml(g.id)}"
+              data-master-rgrp-name="${escapeHtml(g.name)}"
+              title="非破坏性整组总闸：关闭时保留组内每条正则各自的开关状态，重新开启后按原状态恢复"
+            >总闸: ${groupOn ? '开' : '关'}</button>
             <button type="button" class="icon-btn" data-rename-rgrp="${escapeHtml(g.id)}">改名</button>
             <button type="button" class="icon-btn" data-del-rgrp="${escapeHtml(g.id)}" style="color:var(--danger);" title="删除分组（规则自动移至未分组）">删组</button>
           </div>
@@ -1485,13 +2461,32 @@ function renderRegexList() {
   // 2. Ungrouped ("未分组") Block
   const ungroupedKey = `__ungrouped_${bindType}_${characterId || 'global'}`;
   const isUngroupedCollapsed = collapsedRegexGroupIds.has(ungroupedKey);
+  const ugEnabledCount = ungroupedRules.filter(r => r.enabled).length;
+  const ugGroupOn = isUngroupedRegexEnabled(state, bindType, characterId);
+  const ugCountLabel = ugGroupOn
+    ? `(已开 ${ugEnabledCount}/${ungroupedRules.length})`
+    : `(保留 ${ugEnabledCount}/${ungroupedRules.length} 条原状态)`;
+
   html += `
-    <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''}">
+    <div class="regex-group-block ${isUngroupedCollapsed ? 'collapsed' : ''} ${ugGroupOn ? '' : 'group-disabled'}">
       <div class="regex-group-head" data-toggle-rgrp="${escapeHtml(ungroupedKey)}">
-        <div class="group-section-title">
+        <div class="group-section-title" style="flex-wrap:wrap;">
           <span>${isUngroupedCollapsed ? '▸' : '▾'}</span>
           <span>未分组</span>
-          <span style="color:var(--text-muted); font-weight:400;">(${ungroupedRules.length} 条)</span>
+          ${ugGroupOn ? '' : '<span class="regex-group-off-tag">总闸已关</span>'}
+          <span style="color:var(--text-muted); font-weight:400;">${ugCountLabel}</span>
+        </div>
+        <div class="regex-group-head-actions">
+          ${ungroupedRules.length > 0 ? `
+            <button
+              type="button"
+              class="btn btn-sm ${ugGroupOn ? 'btn-toggle on' : ''}"
+              data-master-ungrouped="1"
+              data-ug-bind="${escapeHtml(bindType)}"
+              data-ug-char="${escapeHtml(characterId || '')}"
+              title="非破坏性整组总闸：关闭时保留每条未分组正则的开关状态，重新开启后按原状态恢复"
+            >总闸: ${ugGroupOn ? '开' : '关'}</button>
+          ` : ''}
         </div>
       </div>
       <div class="regex-group-body">
@@ -1515,6 +2510,41 @@ function renderRegexList() {
     });
   });
 
+  listEl.querySelectorAll('[data-master-rgrp-id]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const gid = btn.dataset.masterRgrpId;
+      const gName = btn.dataset.masterRgrpName || '分组';
+      const nowOn = toggleRegexGroupEnabled(state, gid);
+      if (nowOn === null) return;
+      await saveVaultState(state);
+      renderRegexList();
+      renderArchiveList();
+      renderReader();
+      updateSandboxPreview();
+      showToast(nowOn
+        ? `已开启「${gName}」总闸（已按组内各条正则原状态恢复生效）`
+        : `已关闭「${gName}」总闸（已保留组内各条正则原开关状态）`);
+    });
+  });
+
+  listEl.querySelectorAll('[data-master-ungrouped]').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const bType = btn.dataset.ugBind || 'global';
+      const cId = btn.dataset.ugChar || null;
+      const nowOn = toggleUngroupedRegexEnabled(state, bType, cId);
+      await saveVaultState(state);
+      renderRegexList();
+      renderArchiveList();
+      renderReader();
+      updateSandboxPreview();
+      showToast(nowOn
+        ? '已开启「未分组」总闸（已按各条正则原状态恢复生效）'
+        : '已关闭「未分组」总闸（已保留组内各条正则原开关状态）');
+    });
+  });
+
   listEl.querySelectorAll('[data-rename-rgrp]').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1524,14 +2554,21 @@ function renderRegexList() {
   });
 
   listEl.querySelectorAll('[data-del-rgrp]').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
+    btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const g = state.regexGroups.find(x => x.id === btn.dataset.delRgrp);
       if (!g) return;
-      deleteRegexGroup(state, g.id);
-      await saveVaultState(state);
-      renderRegexList();
-      showToast(`已删除正则分组「${g.name}」，规则已移至未分组`);
+      openDangerConfirmModal({
+        title: '确认删除正则分组？',
+        message: `确认删除正则分组「${g.name}」吗？分组内的规则会自动保留并移至「未分组」。`,
+        confirmLabel: '确认删除分组',
+        onConfirm: async () => {
+          deleteRegexGroup(state, g.id);
+          await saveVaultState(state);
+          renderRegexList();
+          showToast(`已删除正则分组「${g.name}」，规则已移至未分组`);
+        },
+      });
     });
   });
 
@@ -1568,8 +2605,22 @@ function renderRegexList() {
           openRegexEditModal(rule);
           return;
         } else if (act === 'delete') {
-          state.regexRules.splice(idx, 1);
-          showToast(`已删除规则「${rule.name}」`);
+          openDangerConfirmModal({
+            title: '确认删除正则规则？',
+            message: `确认删除正则规则「${rule.name}」吗？删除后无法恢复。`,
+            confirmLabel: '确认删除规则',
+            onConfirm: async () => {
+              const delIdx = state.regexRules.findIndex(x => x.id === ruleId);
+              if (delIdx !== -1) state.regexRules.splice(delIdx, 1);
+              await saveVaultState(state);
+              renderRegexList();
+              renderArchiveList();
+              renderReader();
+              updateSandboxPreview();
+              showToast(`已删除规则「${rule.name}」`);
+            },
+          });
+          return;
         }
 
         await saveVaultState(state);
@@ -1803,9 +2854,10 @@ function updateSandboxPreview() {
     userName: state.settings.fallbackUserName || '旅人',
     charName: charObj?.name || '林栖',
   };
-  const rulesToRun = bindType === 'character' && characterId
+  const rulesToRun = (bindType === 'character' && characterId
     ? [...getGlobalRegexRules(), ...getCharacterLocalRules(characterId)]
-    : getGlobalRegexRules();
+    : getGlobalRegexRules()
+  ).filter(r => isRuleGroupEnabled(state, r));
 
   const afterRegex = applyRegexPipeline(raw, rulesToRun, {
     mode: 'surface',
@@ -1871,8 +2923,9 @@ async function applyParsedBackupObject(parsed, mode) {
   }
   currentArchiveId = state.archives[0]?.id || null;
   selectedCharacterId = null;
+  await saveReaderBgImage(state, state.readerBgImage || '');
   applyAppTheme(state.settings.theme);
-  applyReaderFontSize(state.settings.readerFontSize || 15);
+  applyReaderAppearance();
   syncOpsDrawerUi();
   await saveVaultState(state);
   renderArchiveList();
@@ -1881,7 +2934,8 @@ async function applyParsedBackupObject(parsed, mode) {
 }
 
 function openTextBackupModal() {
-  const fullJson = JSON.stringify(buildFullBackupObject());
+  const textSafeObj = { ...buildFullBackupObject(), readerBgImage: '' };
+  const fullJson = JSON.stringify(textSafeObj);
   openModal({
     title: '复制 / 粘贴全量备份码（免文件下载迁移）',
     bodyHtml: `
@@ -1912,14 +2966,26 @@ function openTextBackupModal() {
       {
         label: '粘贴覆盖还原',
         className: 'btn-danger',
-        onClick: async () => {
+        onClick: () => {
+          let parsed;
           try {
-            const parsed = JSON.parse($('m-backup-textarea').value.trim());
-            await applyParsedBackupObject(parsed, 'replace');
-            closeModal();
+            parsed = JSON.parse($('m-backup-textarea').value.trim());
           } catch (err) {
             showToast('备份码解析失败: ' + err.message);
+            return;
           }
+          openDangerConfirmModal({
+            title: '确认覆盖还原全部数据？',
+            message: `即将用粘贴的备份数据完全覆盖当前所有内容（现有 ${state.archives.length} 篇归档、${state.regexRules.length} 条正则与本地配置将被替换），此操作无法撤销！`,
+            confirmLabel: '确认覆盖还原',
+            onConfirm: async () => {
+              try {
+                await applyParsedBackupObject(parsed, 'replace');
+              } catch (err) {
+                showToast('覆盖还原失败: ' + err.message);
+              }
+            },
+          });
         },
       },
     ],
@@ -2006,7 +3072,7 @@ function updateReceiverUi() {
 }
 
 async function ingestNewArchiveObject(importBundle) {
-  const { archive, targetCharacter, targetGroup, importedCharacterRegex } = importBundle;
+  const { archive, targetCharacter, targetGroup, importedCharacterRegex, activePresetName } = importBundle;
   const charObj = ensureCharacter(state, targetCharacter?.name || archive.charName, targetCharacter?.avatar || '');
   const groupId = ensureCharacterGroup(charObj, targetGroup);
 
@@ -2014,8 +3080,11 @@ async function ingestNewArchiveObject(importBundle) {
   archive.groupId = groupId;
   archive.charName = archive.charName || charObj.name;
 
-  // Merge imported character-scoped regex into first-class character local regex rules
-  const addedRx = mergeCharacterRegexRules(state, charObj.id, importedCharacterRegex || []);
+  // Merge imported character-scoped & preset regex into corresponding regex groups
+  const addedRx = mergeCharacterRegexRules(state, charObj.id, importedCharacterRegex || [], {
+    defaultGroupName: charObj.name,
+    activePresetName: activePresetName || '',
+  });
 
   let autoCleaned = 0;
   if (state.settings.autoDirectOnImport) {
@@ -2032,7 +3101,7 @@ async function ingestNewArchiveObject(importBundle) {
   renderSyncStats();
 
   const groupName = getCharacterGroupName(charObj, groupId);
-  const rxHint = addedRx > 0 ? `，已入库 ${addedRx} 条角色局部正则` : '';
+  const rxHint = addedRx > 0 ? `，已按分组入库 ${addedRx} 条正则` : '';
   const cleanHint = autoCleaned > 0 ? `，自动直接清洗 ${autoCleaned} 楼` : '';
   showToast(`已归入「${charObj.name} / ${groupName}」（${archive.messages.length} 楼${rxHint}${cleanHint}）`);
 }
@@ -2057,7 +3126,7 @@ async function initApp() {
   currentArchiveId = state.archives[0]?.id || null;
 
   applyAppTheme(state.settings.theme);
-  applyReaderFontSize(state.settings.readerFontSize || 15);
+  applyReaderAppearance();
   syncOpsDrawerUi();
   $('sandbox-raw-input').value = SANDBOX_SAMPLE_TEXT;
 
@@ -2125,16 +3194,19 @@ async function initApp() {
     }
   });
 
-  // Font Size controls
+  // Font Size & Visual Appearance controls
   $('btn-font-smaller').addEventListener('click', async () => {
-    applyReaderFontSize((state.settings.readerFontSize || 15) - 1);
+    applyReaderFontSize((getReaderStyle().fontSize || 16) - 1);
     await saveVaultState(state);
   });
 
   $('btn-font-larger').addEventListener('click', async () => {
-    applyReaderFontSize((state.settings.readerFontSize || 15) + 1);
+    applyReaderFontSize((getReaderStyle().fontSize || 16) + 1);
     await saveVaultState(state);
   });
+
+  $('btn-reader-appearance')?.addEventListener('click', openReaderAppearanceModal);
+  $('btn-css-open-appearance')?.addEventListener('click', openReaderAppearanceModal);
 
   // Search input
   $('search-archives-input').addEventListener('input', (e) => {
@@ -2149,6 +3221,10 @@ async function initApp() {
   $('btn-back-to-chars').addEventListener('click', () => {
     selectedCharacterId = null;
     renderArchiveList();
+  });
+  $('btn-edit-char-note')?.addEventListener('click', () => {
+    const ch = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;
+    if (ch) openEditCharacterNoteModal(ch);
   });
   $('btn-new-char-group').addEventListener('click', () => {
     const ch = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;
@@ -2209,19 +3285,46 @@ async function initApp() {
   });
 
   $('btn-floor-prev').addEventListener('click', () => {
-    jumpToFloor(currentVisibleFloor - 1);
+    jumpToFloor(currentVisibleFloor - 1, { instant: true });
   });
 
   $('btn-floor-next').addEventListener('click', () => {
-    jumpToFloor(currentVisibleFloor + 1);
+    jumpToFloor(currentVisibleFloor + 1, { instant: true });
   });
 
-  $('floor-jumper-slider').addEventListener('input', (e) => {
-    const total = getCurrentArchive()?.messages?.length || 1;
-    const target = Number(e.target.value);
-    $('floor-jumper-readout').textContent = `#${target} / ${total}`;
-    $('floor-jumper-fab-label').textContent = `#${target}/${total}`;
-    jumpToFloor(target, { instant: true });
+  const sliderEl = $('floor-jumper-slider');
+  const sliderWrap = $('floor-jumper-slider-wrap');
+  let sliderDragRaf = 0;
+  let pendingSliderPct = 0;
+
+  const startSliderDrag = () => {
+    isDraggingFloorSlider = true;
+    if (sliderWrap) sliderWrap.classList.add('dragging');
+    updateDragBadgeUi(sliderEl.value);
+  };
+  const endSliderDrag = () => {
+    isDraggingFloorSlider = false;
+    if (sliderWrap) sliderWrap.classList.remove('dragging');
+  };
+
+  sliderEl.addEventListener('pointerdown', startSliderDrag);
+  sliderEl.addEventListener('touchstart', startSliderDrag, { passive: true });
+  sliderEl.addEventListener('pointerup', endSliderDrag);
+  sliderEl.addEventListener('pointercancel', endSliderDrag);
+  sliderEl.addEventListener('touchend', endSliderDrag);
+  sliderEl.addEventListener('change', endSliderDrag);
+
+  sliderEl.addEventListener('input', (e) => {
+    pendingSliderPct = Number(e.target.value);
+    isDraggingFloorSlider = true;
+    if (sliderWrap) sliderWrap.classList.add('dragging');
+    updateDragBadgeUi(pendingSliderPct);
+    if (!sliderDragRaf) {
+      sliderDragRaf = requestAnimationFrame(() => {
+        sliderDragRaf = 0;
+        scrollCurrentFloorByPercent(pendingSliderPct);
+      });
+    }
   });
 
   $('btn-toggle-surface').addEventListener('click', async () => {
@@ -2234,7 +3337,7 @@ async function initApp() {
   $('btn-run-direct').addEventListener('click', () => {
     const arch = getCurrentArchive();
     if (!arch) return;
-    const directRules = getEffectiveRulesForArchive(arch).filter(r => r.enabled && r.mode === 'direct');
+    const directRules = getRunnableRulesForArchive(arch).filter(r => r.enabled && r.mode === 'direct');
     if (directRules.length === 0) {
       showToast('没有已启用的【直接处理】规则，请先前往「正则」页启用');
       return;
@@ -2407,17 +3510,27 @@ async function initApp() {
     showToast('已新建 CSS 方案');
   });
 
-  $('btn-delete-css-theme').addEventListener('click', async () => {
+  $('btn-delete-css-theme').addEventListener('click', () => {
     if (state.cssThemes.length <= 1) {
       showToast('至少需要保留一套 CSS 方案');
       return;
     }
     const selId = $('css-theme-selector').value;
-    state.cssThemes = state.cssThemes.filter(t => t.id !== selId);
-    state.settings.defaultCssThemeId = state.cssThemes[0].id;
-    await saveVaultState(state);
-    renderCssStudio();
-    showToast('已删除该 CSS 方案');
+    const themeObj = state.cssThemes.find(t => t.id === selId);
+    const themeName = themeObj?.name || '该 CSS 方案';
+    openDangerConfirmModal({
+      title: '确认删除 CSS 方案？',
+      message: `确认删除 CSS 方案「${themeName}」吗？删除后无法恢复。`,
+      confirmLabel: '确认删除方案',
+      onConfirm: async () => {
+        state.cssThemes = state.cssThemes.filter(t => t.id !== selId);
+        state.settings.defaultCssThemeId = state.cssThemes[0].id;
+        await saveVaultState(state);
+        renderCssStudio();
+        renderReader();
+        showToast(`已删除 CSS 方案「${themeName}」`);
+      },
+    });
   });
 
   // Mobile APK & Extension System Share Buttons
@@ -2551,17 +3664,11 @@ async function initApp() {
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
         if (bindType === 'character') {
-          added += mergeCharacterRegexRules(state, characterId, Array.isArray(parsed) ? parsed : [parsed]);
+          added += mergeCharacterRegexRules(state, characterId, list);
         } else {
-          const rules = normalizeImportedRegexRules(parsed, {
-            bindType: 'global',
-            characterId: null,
-            groupId: null,
-            source: 'imported',
-          });
-          state.regexRules.push(...rules);
-          added += rules.length;
+          added += mergeGlobalRegexRules(state, list);
         }
       } catch (err) {
         showToast(`解析正则文件 ${file.name} 失败`);
@@ -2573,7 +3680,7 @@ async function initApp() {
       renderArchiveList();
       renderReader();
       updateSandboxPreview();
-      showToast(`成功导入 ${added} 条${bindType === 'character' ? '角色局部' : '全局'}正则规则（位于未分组）`);
+      showToast(`成功导入 ${added} 条${bindType === 'character' ? '角色局部' : '全局'}正则规则`);
     }
     e.target.value = '';
   });
@@ -2633,7 +3740,22 @@ async function initApp() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await applyParsedBackupObject(parsed, vaultImportMode);
+      if (vaultImportMode === 'replace') {
+        openDangerConfirmModal({
+          title: '确认覆盖还原全部数据？',
+          message: `即将使用备份文件「${file.name}」完全覆盖当前所有数据（现有 ${state.archives.length} 篇归档、${state.regexRules.length} 条正则与本地配置将被替换），此操作无法撤销！`,
+          confirmLabel: '确认覆盖还原',
+          onConfirm: async () => {
+            try {
+              await applyParsedBackupObject(parsed, 'replace');
+            } catch (err) {
+              showToast('覆盖还原失败: ' + err.message);
+            }
+          },
+        });
+      } else {
+        await applyParsedBackupObject(parsed, 'merge');
+      }
     } catch (err) {
       showToast('读取备份文件失败: ' + err.message);
     }

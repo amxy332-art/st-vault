@@ -12,6 +12,7 @@ export const DEFAULT_GROUP_NAME = '默认分组';
 const DB_NAME = 'st_vault_indexeddb';
 const STORE_NAME = 'kv_store';
 const STATE_KEY = 'vault_state_v1';
+const READER_BG_KEY = 'reader_bg_image_v1';
 
 function genId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -63,10 +64,18 @@ function normalizeCharacter(charObj) {
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     .map((g, idx) => ({ ...g, isDefault: false, order: idx + 1 }));
 
+  const pinned = Boolean(charObj?.pinned);
+  const pinnedAt = pinned
+    ? (typeof charObj?.pinnedAt === 'number' && charObj.pinnedAt > 0 ? charObj.pinnedAt : Date.now())
+    : 0;
+
   return {
     id,
     name,
     avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
+    note: typeof charObj?.note === 'string' ? charObj.note.trim() : '',
+    pinned,
+    pinnedAt,
     defaultGroupId: defaultGroup.id,
     groups: [defaultGroup, ...sortedCustom],
     createdAt: charObj?.createdAt || Date.now(),
@@ -74,16 +83,33 @@ function normalizeCharacter(charObj) {
   };
 }
 
+export const DEFAULT_READER_STYLE = {
+  bgColor: '',          // '' = follow theme default (warm paper / night slate-blue)
+  paperTexture: true,   // subtle paper grain texture
+  hasBgImage: false,    // whether a custom local background image is active
+  bgBrightness: 100,    // 15..150 (%) — applied ONLY to independent background layer
+  bgBlur: 0,            // 0..24 (px) — applied ONLY to independent background layer
+  textColor: '',        // '' = follow theme ink default
+  quoteColor: '',       // '' = follow theme crimson/brick default
+  fontFamily: 'serif',  // 'serif' | 'sans' | 'system'
+  fontSize: 16,         // 12..26 px
+  lineHeight: 1.85,     // 1.4..2.4
+  paraSpacing: 0.95,    // 0.3..2.0 em
+  pagePaddingX: 16,     // 4..48 px
+};
+
 function createBaseSettings() {
   return {
-    theme: 'dark',
+    theme: 'light',
     surfaceEnabled: true,
     viewMode: 'floor',
     defaultCssThemeId: 'css_tavern_warm',
     autoDirectOnImport: false,
     defaultImportFolder: DEFAULT_GROUP_NAME,
     fallbackUserName: 'User',
-    readerFontSize: 15,
+    readerFontSize: 16,
+    readerStyle: { ...DEFAULT_READER_STYLE },
+    ungroupedRegexEnabled: {}, // { [scopeKey]: boolean } — non-destructive master switch for ungrouped rules
     opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
   };
 }
@@ -114,6 +140,9 @@ export function ensureCharacter(state, charName, avatar = '') {
       id,
       name: cleanName,
       avatar: avatar || '',
+      note: '',
+      pinned: false,
+      pinnedAt: 0,
       defaultGroupId: defGroup.id,
       groups: [defGroup],
       createdAt: Date.now(),
@@ -125,6 +154,45 @@ export function ensureCharacter(state, charName, avatar = '') {
     found.updatedAt = Date.now();
   }
   return found;
+}
+
+export function updateCharacterNote(state, characterId, noteText) {
+  const character = (state.characters || []).find(c => c.id === characterId);
+  if (!character) return null;
+  character.note = String(noteText || '').trim();
+  character.updatedAt = Date.now();
+  return character.note;
+}
+
+export function toggleCharacterPin(state, characterId) {
+  const character = (state.characters || []).find(c => c.id === characterId);
+  if (!character) return null;
+  character.pinned = !Boolean(character.pinned);
+  character.pinnedAt = character.pinned ? Date.now() : 0;
+  character.updatedAt = Date.now();
+  return character.pinned;
+}
+
+export function deleteCharacter(state, characterId) {
+  const idx = (state.characters || []).findIndex(c => c.id === characterId);
+  if (idx === -1) return null;
+  const [removedChar] = state.characters.splice(idx, 1);
+
+  const prevArchCount = (state.archives || []).length;
+  state.archives = (state.archives || []).filter(a => a.characterId !== characterId);
+  const removedArchivesCount = prevArchCount - state.archives.length;
+
+  state.regexGroups = (state.regexGroups || []).filter(
+    g => !(g.bindType === 'character' && g.characterId === characterId)
+  );
+  state.regexRules = (state.regexRules || []).filter(
+    r => !(r.bindType === 'character' && r.characterId === characterId)
+  );
+
+  return {
+    character: removedChar,
+    removedArchivesCount,
+  };
 }
 
 export function ensureCharacterGroup(character, groupName) {
@@ -217,10 +285,51 @@ function regexSignature(rule) {
   return `${rule.characterId || ''}||${rule.findRegex || ''}||${rule.replaceString || ''}||${rule.scope || 'all'}`;
 }
 
-export function mergeCharacterRegexRules(state, characterId, incomingRules = []) {
+export function getUngroupedRegexScopeKey(bindType, characterId) {
+  return bindType === 'character' ? `char_${characterId || 'none'}` : 'global';
+}
+
+export function isUngroupedRegexEnabled(state, bindType = 'global', characterId = null) {
+  const map = state?.settings?.ungroupedRegexEnabled;
+  if (!map || typeof map !== 'object') return true;
+  const key = getUngroupedRegexScopeKey(bindType, characterId);
+  return map[key] !== false;
+}
+
+export function toggleUngroupedRegexEnabled(state, bindType = 'global', characterId = null) {
+  if (!state?.settings) return true;
+  if (!state.settings.ungroupedRegexEnabled || typeof state.settings.ungroupedRegexEnabled !== 'object') {
+    state.settings.ungroupedRegexEnabled = {};
+  }
+  const key = getUngroupedRegexScopeKey(bindType, characterId);
+  const next = state.settings.ungroupedRegexEnabled[key] === false;
+  state.settings.ungroupedRegexEnabled[key] = next;
+  return next;
+}
+
+export function toggleRegexGroupEnabled(state, groupId) {
+  const g = (state?.regexGroups || []).find(x => x.id === groupId);
+  if (!g) return null;
+  g.enabled = !(g.enabled !== false);
+  return g.enabled;
+}
+
+export function isRuleGroupEnabled(state, rule) {
+  if (!rule) return false;
+  if (rule.groupId) {
+    const g = (state?.regexGroups || []).find(x => x.id === rule.groupId);
+    if (g) return g.enabled !== false;
+  }
+  return isUngroupedRegexEnabled(state, rule.bindType, rule.characterId);
+}
+
+export function mergeCharacterRegexRules(state, characterId, incomingRules = [], options = {}) {
   if (!characterId || !Array.isArray(incomingRules) || incomingRules.length === 0) {
     return 0;
   }
+  const defaultGroupName = typeof options.defaultGroupName === 'string' ? options.defaultGroupName.trim() : '';
+  const activePresetName = typeof options.activePresetName === 'string' ? options.activePresetName.trim() : '';
+
   const normalized = normalizeImportedRegexRules(incomingRules, {
     bindType: 'character',
     characterId,
@@ -228,30 +337,97 @@ export function mergeCharacterRegexRules(state, characterId, incomingRules = [])
     source: 'imported',
   });
 
-  const existingSigs = new Set(
-    state.regexRules
-      .filter(r => r.bindType === 'character' && r.characterId === characterId)
-      .map(regexSignature)
-  );
+  const existingBySig = new Map();
+  for (const existing of state.regexRules) {
+    if (existing.bindType === 'character' && existing.characterId === characterId) {
+      existingBySig.set(regexSignature(existing), existing);
+    }
+  }
 
   let added = 0;
   for (const rule of normalized) {
+    const isPreset = rule.importOrigin === 'preset';
+    const targetGroupName = isPreset
+      ? (rule.groupName || rule.presetName || activePresetName || '预设正则')
+      : (rule.groupName || defaultGroupName || '');
+
+    let resolvedGroupId = rule.groupId || null;
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'character',
+        characterId,
+      });
+      if (grp) resolvedGroupId = grp.id;
+    }
+
+    delete rule.groupName;
+    delete rule.presetName;
+    delete rule.importOrigin;
+
     rule.bindType = 'character';
     rule.characterId = characterId;
-    rule.groupId = rule.groupId || null;
-    rule.source = rule.source || 'imported';
+    rule.groupId = resolvedGroupId;
+    rule.source = 'imported';
+
     const sig = regexSignature(rule);
-    if (!existingSigs.has(sig)) {
-      rule.order = state.regexRules.length;
-      state.regexRules.push(rule);
-      existingSigs.add(sig);
-      added++;
+    if (existingBySig.has(sig)) {
+      const prev = existingBySig.get(sig);
+      // If previously ungrouped and now carries a group, assign it cleanly
+      if (prev && !prev.groupId && resolvedGroupId) {
+        prev.groupId = resolvedGroupId;
+      }
+      continue;
     }
+
+    rule.order = state.regexRules.length;
+    state.regexRules.push(rule);
+    existingBySig.set(sig, rule);
+    added++;
   }
   return added;
 }
 
-export function createRegexGroup(state, { name, bindType = 'global', characterId = null }) {
+export function mergeGlobalRegexRules(state, incomingRules = []) {
+  if (!Array.isArray(incomingRules) || incomingRules.length === 0) {
+    return 0;
+  }
+  const normalized = normalizeImportedRegexRules(incomingRules, {
+    bindType: 'global',
+    characterId: null,
+    groupId: null,
+    source: 'imported',
+  });
+
+  let added = 0;
+  for (const rule of normalized) {
+    const targetGroupName = rule.groupName || rule.presetName || '';
+    let resolvedGroupId = rule.groupId || null;
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'global',
+        characterId: null,
+      });
+      if (grp) resolvedGroupId = grp.id;
+    }
+
+    delete rule.groupName;
+    delete rule.presetName;
+    delete rule.importOrigin;
+
+    rule.bindType = 'global';
+    rule.characterId = null;
+    rule.groupId = resolvedGroupId;
+    rule.source = 'imported';
+    rule.order = state.regexRules.length;
+    state.regexRules.push(rule);
+    added++;
+  }
+  return added;
+}
+
+export function createRegexGroup(state, { name, bindType = 'global', characterId = null, enabled = true }) {
   const clean = String(name || '').trim();
   if (!clean) return null;
   const scopedType = bindType === 'character' ? 'character' : 'global';
@@ -267,6 +443,7 @@ export function createRegexGroup(state, { name, bindType = 'global', characterId
     name: clean,
     bindType: scopedType,
     characterId: charId,
+    enabled: enabled !== false,
     order: state.regexGroups.length,
   };
   state.regexGroups.push(group);
@@ -400,6 +577,15 @@ export function normalizeVaultState(raw) {
   }
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
+  settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
+  settings.ungroupedRegexEnabled = (settings.ungroupedRegexEnabled && typeof settings.ungroupedRegexEnabled === 'object')
+    ? { ...settings.ungroupedRegexEnabled }
+    : {};
+  const readerBgImage = typeof raw.readerBgImage === 'string' ? raw.readerBgImage : '';
+  if (readerBgImage) {
+    settings.readerStyle.hasBgImage = true;
+  }
+
   const cssThemes = Array.isArray(raw.cssThemes) && raw.cssThemes.length > 0
     ? raw.cssThemes
     : structuredClone(DEFAULT_CSS_THEMES);
@@ -412,6 +598,7 @@ export function normalizeVaultState(raw) {
     type: 'st_vault_full_backup',
     version: 2,
     settings,
+    readerBgImage,
     characters,
     archives: [],
     regexGroups: [],
@@ -461,6 +648,7 @@ export function normalizeVaultState(raw) {
       name: String(g.name).trim(),
       bindType: isChar ? 'character' : 'global',
       characterId: isChar ? g.characterId : null,
+      enabled: g.enabled !== false,
       order: typeof g.order === 'number' ? g.order : idx,
     });
   });
@@ -504,6 +692,52 @@ function openIdb() {
   });
 }
 
+export async function loadReaderBgImage(fallbackFromState = '') {
+  try {
+    const db = await openIdb();
+    const saved = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(READER_BG_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (typeof saved === 'string' && saved.startsWith('data:image/')) {
+      return saved;
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB loadReaderBgImage fallback:', e);
+  }
+  if (typeof fallbackFromState === 'string' && fallbackFromState.startsWith('data:image/')) {
+    return fallbackFromState;
+  }
+  return '';
+}
+
+export async function saveReaderBgImage(state, dataUrl) {
+  const clean = typeof dataUrl === 'string' && dataUrl.startsWith('data:image/') ? dataUrl : '';
+  if (state) {
+    state.readerBgImage = clean;
+    if (state.settings?.readerStyle) {
+      state.settings.readerStyle.hasBgImage = Boolean(clean);
+    }
+  }
+  try {
+    const db = await openIdb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      if (clean) {
+        tx.objectStore(STORE_NAME).put(clean, READER_BG_KEY);
+      } else {
+        tx.objectStore(STORE_NAME).delete(READER_BG_KEY);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB saveReaderBgImage error:', e);
+  }
+}
+
 export async function loadVaultState() {
   // 1. Prefer Android Native File Storage when running inside APK
   if (window.AndroidBridge && typeof window.AndroidBridge.loadVaultJson === 'function') {
@@ -512,6 +746,9 @@ export async function loadVaultState() {
       if (raw && raw.trim().startsWith('{')) {
         const parsed = JSON.parse(raw);
         const normalized = normalizeVaultState(parsed);
+        const bgImg = await loadReaderBgImage(normalized.readerBgImage);
+        normalized.readerBgImage = bgImg;
+        normalized.settings.readerStyle.hasBgImage = Boolean(bgImg);
         if (!parsed.version || parsed.version < 2) {
           await saveVaultState(normalized);
         }
@@ -533,6 +770,9 @@ export async function loadVaultState() {
     });
     if (saved && typeof saved === 'object') {
       const normalized = normalizeVaultState(saved);
+      const bgImg = await loadReaderBgImage(normalized.readerBgImage);
+      normalized.readerBgImage = bgImg;
+      normalized.settings.readerStyle.hasBgImage = Boolean(bgImg);
       if (!saved.version || saved.version < 2) {
         await saveVaultState(normalized);
       }
@@ -705,15 +945,24 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
           obj.targetGroup !== undefined ? obj.targetGroup : (obj.groupName || null)
         );
 
-        // v2 prefers `characterRegex`; v1 fallback reads `snapshotRegex`
+        // v2 prefers `characterRegex`; v1 fallback reads `snapshotRegex`; also support optional `presetRegex`
+        const activePresetName = typeof obj.activePresetName === 'string' ? obj.activePresetName.trim() : '';
         const rawCharRegex = Array.isArray(obj.characterRegex)
           ? obj.characterRegex
           : (Array.isArray(obj.snapshotRegex) ? obj.snapshotRegex : []);
+        const rawPresetRegex = Array.isArray(obj.presetRegex)
+          ? obj.presetRegex.map(r => (r && typeof r === 'object' ? {
+              ...r,
+              source: 'preset',
+              group: r.group || r.groupName || r.presetName || activePresetName || '预设正则',
+            } : r))
+          : [];
 
         return {
           targetCharacter: { name: charName, avatar: charAvatar },
           targetGroup: targetGroup && String(targetGroup).trim() ? String(targetGroup).trim() : null,
-          importedCharacterRegex: rawCharRegex,
+          activePresetName,
+          importedCharacterRegex: [...rawCharRegex, ...rawPresetRegex],
           archive: {
             id: genId('arch'),
             characterId: '',
@@ -818,7 +1067,17 @@ export function mergeVaultStates(current, incomingRaw) {
   const merged = structuredClone(normalizeVaultState(current));
 
   if (incomingRaw && incomingRaw.settings) {
-    merged.settings = { ...merged.settings, ...incomingRaw.settings };
+    merged.settings = {
+      ...merged.settings,
+      ...incomingRaw.settings,
+      readerStyle: {
+        ...(merged.settings?.readerStyle || DEFAULT_READER_STYLE),
+        ...(incomingRaw.settings?.readerStyle || {}),
+      },
+    };
+  }
+  if (incomingRaw && typeof incomingRaw.readerBgImage === 'string' && incomingRaw.readerBgImage) {
+    merged.readerBgImage = incomingRaw.readerBgImage;
   }
 
   // Normalize incoming (automatically migrates v1 backups to v2!)
@@ -840,6 +1099,11 @@ export function mergeVaultStates(current, incomingRaw) {
     } else {
       charIdRemap.set(incChar.id, targetChar.id);
       if (incChar.avatar && !targetChar.avatar) targetChar.avatar = incChar.avatar;
+      if (incChar.note && !targetChar.note) targetChar.note = incChar.note;
+      if (incChar.pinned && !targetChar.pinned) {
+        targetChar.pinned = true;
+        targetChar.pinnedAt = incChar.pinnedAt || Date.now();
+      }
       for (const g of incChar.groups) {
         if (g.isDefault) {
           groupIdRemap.set(g.id, targetChar.defaultGroupId);
@@ -914,7 +1178,17 @@ export function mergeVaultStates(current, incomingRaw) {
 export function replaceVaultStates(current, incomingRaw) {
   if (incomingRaw && incomingRaw.type === 'st_vault_config_backup') {
     const base = normalizeVaultState(current);
-    const nextSettings = { ...base.settings, ...(incomingRaw.settings || {}) };
+    const nextSettings = {
+      ...base.settings,
+      ...(incomingRaw.settings || {}),
+      readerStyle: {
+        ...(base.settings?.readerStyle || DEFAULT_READER_STYLE),
+        ...(incomingRaw.settings?.readerStyle || {}),
+      },
+    };
+    const nextBgImage = typeof incomingRaw.readerBgImage === 'string' && incomingRaw.readerBgImage
+      ? incomingRaw.readerBgImage
+      : base.readerBgImage;
     const nextCss = Array.isArray(incomingRaw.cssThemes) && incomingRaw.cssThemes.length > 0
       ? incomingRaw.cssThemes
       : base.cssThemes;
@@ -931,6 +1205,7 @@ export function replaceVaultStates(current, incomingRaw) {
     return normalizeVaultState({
       ...base,
       settings: nextSettings,
+      readerBgImage: nextBgImage,
       cssThemes: nextCss,
       regexGroups: [...incomingGlobalGroups, ...existingCharGroups],
       regexRules: [...incomingGlobalRules, ...existingCharRules],

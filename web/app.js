@@ -21,6 +21,7 @@ import {
   mergeVaultStates,
   replaceVaultStates,
   ensureCharacter,
+  updateCharacterNote,
   toggleCharacterPin,
   deleteCharacter,
   ensureCharacterGroup,
@@ -133,8 +134,8 @@ function applyReaderAppearance(overrideStyle = null, overrideBgImage = undefined
   const lineHeight = Math.min(2.4, Math.max(1.4, Number(rs.lineHeight) || 1.85));
   const paraSpacing = Math.min(2.0, Math.max(0.3, Number(rs.paraSpacing) || 0.95));
   const pagePaddingX = Math.min(48, Math.max(4, Number.isFinite(rawPad) ? rawPad : 16));
-  const bgBrightness = Math.min(150, Math.max(15, Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100));
-  const bgBlur = Math.min(24, Math.max(0, Number.isFinite(Number(rs.bgBlur)) ? Number(rs.bgBlur) : 0));
+  const bgBrightness = Math.min(150, Math.max(20, Number.isFinite(Number(rs.bgBrightness)) ? Number(rs.bgBrightness) : 100));
+  const bgBlur = Math.min(20, Math.max(0, Number.isFinite(Number(rs.bgBlur)) ? Number(rs.bgBlur) : 0));
   const fontStack = FONT_FAMILY_MAP[rs.fontFamily] || FONT_FAMILY_MAP.serif;
 
   rs.fontSize = fontSize;
@@ -247,20 +248,41 @@ function openReaderAppearanceModal() {
       <div class="appearance-grid">
         <div class="appearance-item full">
           <div class="appearance-label-row">
-            <span>自定义背景图片（独立背景层 + 离线持久化）</span>
-            <span class="appearance-val" id="ap-bg-img-status">${draftBgImage ? '已启用自定义背景图' : '未设置（当前使用纯色背景）'}</span>
+            <span>阅读背景 · 内置预设（含柔和纸质纹理）</span>
+            <span class="appearance-val">一键切换底纹</span>
+          </div>
+          <div class="appearance-preset-row">
+            <button type="button" class="appearance-preset-btn" data-bg-preset="paper">
+              <span class="appearance-preset-swatch" style="background:#f4efe4;"></span>
+              <span>纸质纹理（暖底）</span>
+            </button>
+            <button type="button" class="appearance-preset-btn" data-bg-preset="night">
+              <span class="appearance-preset-swatch" style="background:#1c222d;"></span>
+              <span>夜间护眼</span>
+            </button>
+            <button type="button" class="appearance-preset-btn" data-bg-preset="follow">
+              <span class="appearance-preset-swatch" style="background:linear-gradient(135deg,#f6f3ec 50%,#1c222d 50%);"></span>
+              <span>跟随主题</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="appearance-item full">
+          <div class="appearance-label-row">
+            <span>阅读背景 · 上传自定义背景图片（离线持久化）</span>
+            <span class="appearance-val" id="ap-bg-img-status">${draftBgImage ? '已启用自定义背景图' : '未设置（当前使用预设/纯色）'}</span>
           </div>
           <div class="appearance-bg-upload-row">
             <div class="appearance-bg-info">
               <div class="appearance-bg-thumb" id="ap-bg-thumb">${draftBgImage ? '' : '无图'}</div>
               <span style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
-                从本机相册或文件夹选择壁纸，可配合下方滑块调节背景明暗与景深模糊。
+                存入本地 IndexedDB，重启 App 不丢失。亮度和模糊度仅作用于底层背景图层，前景正文始终清晰。
               </span>
             </div>
             <div style="display:flex; gap:6px; flex-shrink:0;">
               <input type="file" id="ap-bg-file-input" accept="image/*" style="display:none;" />
-              <button type="button" class="btn btn-sm btn-primary" id="ap-btn-upload-bg">上传本地图片</button>
-              <button type="button" class="btn btn-sm" id="ap-btn-clear-bg" ${draftBgImage ? '' : 'disabled'}>清除图片</button>
+              <button type="button" class="btn btn-sm btn-primary" id="ap-btn-upload-bg">选择背景图片</button>
+              <button type="button" class="btn btn-sm" id="ap-btn-clear-bg" ${draftBgImage ? '' : 'disabled'}>清除背景图</button>
             </div>
           </div>
           <div class="appearance-bg-sliders">
@@ -269,21 +291,21 @@ function openReaderAppearanceModal() {
                 <span>背景亮度</span>
                 <span class="appearance-val" id="ap-bg-bright-val">${draft.bgBrightness}%</span>
               </div>
-              <input type="range" id="ap-bg-brightness" class="appearance-range" min="15" max="150" step="1" value="${draft.bgBrightness}" />
+              <input type="range" id="ap-bg-brightness" class="appearance-range" min="20" max="150" step="1" value="${draft.bgBrightness}" />
             </div>
             <div>
               <div class="appearance-label-row" style="margin-bottom:4px;">
                 <span>背景模糊度</span>
                 <span class="appearance-val" id="ap-bg-blur-val">${draft.bgBlur}px</span>
               </div>
-              <input type="range" id="ap-bg-blur" class="appearance-range" min="0" max="24" step="0.5" value="${draft.bgBlur}" />
+              <input type="range" id="ap-bg-blur" class="appearance-range" min="0" max="20" step="0.5" value="${draft.bgBlur}" />
             </div>
           </div>
         </div>
 
         <div class="appearance-item">
           <div class="appearance-label-row">
-            <span>纯色底色</span>
+            <span>阅读背景 · 自定义纯色</span>
             <button type="button" class="btn btn-sm" id="ap-bg-reset" style="padding:2px 6px; font-size:11px;">跟随主题</button>
           </div>
           <div class="appearance-color-row">
@@ -292,7 +314,7 @@ function openReaderAppearanceModal() {
           </div>
           <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary); cursor:pointer; margin-top:2px;">
             <input type="checkbox" id="ap-paper-tex" ${draft.paperTexture ? 'checked' : ''} />
-            <span>纯色模式下开启细微纸纹</span>
+            <span>开启细微纸质纹理底纹</span>
           </label>
         </div>
 
@@ -426,6 +448,51 @@ function openReaderAppearanceModal() {
   const syncLive = () => applyReaderAppearance(draft, draftBgImage);
   syncBgThumbUi();
   syncLive();
+
+  $('modal-body').querySelectorAll('[data-bg-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.bgPreset;
+      draftBgImage = '';
+      draft.hasBgImage = false;
+      draft.bgBrightness = 100;
+      draft.bgBlur = 0;
+      $('ap-bg-brightness').value = '100';
+      $('ap-bg-bright-val').textContent = '100%';
+      $('ap-bg-blur').value = '0';
+      $('ap-bg-blur-val').textContent = '0px';
+
+      if (preset === 'paper') {
+        draft.bgColor = '#f4efe4';
+        draft.textColor = '#2b2620';
+        draft.paperTexture = true;
+        $('ap-bg-color').value = '#f4efe4';
+        $('ap-bg-val').textContent = '#f4efe4';
+        $('ap-text-color').value = '#2b2620';
+        $('ap-text-val').textContent = '#2b2620';
+        $('ap-paper-tex').checked = true;
+      } else if (preset === 'night') {
+        draft.bgColor = '#1c222d';
+        draft.textColor = '#d6dce4';
+        draft.paperTexture = false;
+        $('ap-bg-color').value = '#1c222d';
+        $('ap-bg-val').textContent = '#1c222d';
+        $('ap-text-color').value = '#d6dce4';
+        $('ap-text-val').textContent = '#d6dce4';
+        $('ap-paper-tex').checked = false;
+      } else {
+        draft.bgColor = '';
+        draft.textColor = '';
+        draft.paperTexture = true;
+        $('ap-bg-color').value = defBg;
+        $('ap-bg-val').textContent = '跟随主题默认';
+        $('ap-text-color').value = defText;
+        $('ap-text-val').textContent = '跟随主题默认';
+        $('ap-paper-tex').checked = true;
+      }
+      syncBgThumbUi();
+      syncLive();
+    });
+  });
 
   $('ap-btn-upload-bg').addEventListener('click', () => $('ap-bg-file-input').click());
   $('ap-bg-file-input').addEventListener('change', async (e) => {
@@ -762,12 +829,51 @@ function highlightPlainSnippet(rawText, query) {
   return `${prefix}${before}<mark class="search-hit-mark">${hit}</mark>${after}${suffix}`;
 }
 
+function openEditCharacterNoteModal(charObj) {
+  if (!charObj) return;
+  openModal({
+    title: `角色备注 · ${charObj.name}`,
+    bodyHtml: `
+      <div class="form-group" style="margin-bottom:4px;">
+        <label class="form-label" for="m-char-note-input">备注内容（留空保存即清空备注，支持在顶部搜索框按备注搜索）</label>
+        <textarea id="m-char-note-input" class="textarea-field" rows="4" placeholder="例如：主线完结 / 高冷学者 / 二周目待续...">${escapeHtml(charObj.note || '')}</textarea>
+      </div>
+    `,
+    footerButtons: [
+      ...(charObj.note ? [{
+        label: '清空备注',
+        className: 'btn-danger',
+        onClick: async () => {
+          updateCharacterNote(state, charObj.id, '');
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          showToast(`已清空「${charObj.name}」的备注`);
+        },
+      }] : []),
+      { label: '取消', onClick: closeModal },
+      {
+        label: '保存备注',
+        className: 'btn-primary',
+        onClick: async () => {
+          const val = $('m-char-note-input').value.trim();
+          updateCharacterNote(state, charObj.id, val);
+          await saveVaultState(state);
+          closeModal();
+          renderArchiveList();
+          showToast(val ? `已保存「${charObj.name}」的备注` : `已清空「${charObj.name}」的备注`);
+        },
+      },
+    ],
+  });
+}
+
 function renderArchiveList() {
   const container = $('archive-list-container');
   const charNavBar = $('char-nav-bar');
   const q = searchQuery.trim().toLowerCase();
 
-  // 1. Global Search Mode across Characters, Groups, Titles & Content (with hit snippets & jump-to-floor)
+  // 1. Global Search Mode across Characters, Notes, Groups, Titles & Content (with hit snippets & jump-to-floor)
   if (q) {
     charNavBar.style.display = 'none';
     const rawQuery = searchQuery.trim();
@@ -778,6 +884,7 @@ function renderArchiveList() {
       const groupName = getCharacterGroupName(charObj, a.groupId);
       const titleHit = (a.title || '').toLowerCase().includes(q);
       const charHit = (charObj?.name || a.charName || '').toLowerCase().includes(q);
+      const charNoteHit = (charObj?.note || '').toLowerCase().includes(q);
       const groupHit = groupName.toLowerCase().includes(q);
 
       const floorHits = [];
@@ -787,19 +894,43 @@ function renderArchiveList() {
         }
       });
 
-      if (titleHit || charHit || groupHit || floorHits.length > 0) {
-        results.push({ archive: a, charObj, groupName, floorHits });
+      if (titleHit || charHit || charNoteHit || groupHit || floorHits.length > 0) {
+        results.push({ archive: a, charObj, groupName, floorHits, charNoteHit });
       }
     }
 
-    if (results.length === 0) {
-      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>没有匹配的归档或正文内容</p></div>`;
+    // Also include characters whose note matches search even if they currently have 0 archives
+    const matchedCharOnly = (state.characters || []).filter(c =>
+      (c.note || '').toLowerCase().includes(q) &&
+      !results.some(r => r.charObj && r.charObj.id === c.id)
+    );
+
+    if (results.length === 0 && matchedCharOnly.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px 12px;"><p>没有匹配的归档、角色备注或正文内容</p></div>`;
       return;
     }
 
-    container.innerHTML = results.map(({ archive: a, charObj, groupName, floorHits }) => {
+    const charOnlyHtml = matchedCharOnly.map(c => `
+      <article class="st-char-card ${c.pinned ? 'is-pinned' : ''}" data-search-char-id="${escapeHtml(c.id)}">
+        <div class="char-avatar-square">
+          ${c.avatar ? `<img src="${escapeHtml(c.avatar)}" alt="" />` : escapeHtml((c.name || '角').trim().charAt(0))}
+        </div>
+        <div class="st-char-main">
+          <div class="st-char-name-row">
+            <h3 class="st-char-name">${highlightPlainSnippet(c.name, rawQuery)}</h3>
+            <span class="meta-tag" style="font-size:10.5px;">备注命中</span>
+          </div>
+          <div class="st-char-note">${highlightPlainSnippet(c.note, rawQuery)}</div>
+        </div>
+      </article>
+    `).join('');
+
+    const archiveResultsHtml = results.map(({ archive: a, charObj, groupName, floorHits, charNoteHit }) => {
       const selectedClass = a.id === currentArchiveId ? 'selected' : '';
       const firstHit = floorHits[0] || null;
+      const noteHitHtml = charNoteHit && charObj?.note
+        ? `<div class="search-hit-snippet">备注：${highlightPlainSnippet(charObj.note, rawQuery)}</div>`
+        : '';
       const snippetHtml = firstHit
         ? `<div class="search-hit-snippet"><span style="color:var(--accent); font-family:var(--font-mono);">#${firstHit.floorIdx + 1}</span> ${highlightPlainSnippet(firstHit.mes, rawQuery)}${floorHits.length > 1 ? ` <span style="color:var(--text-muted);">(共命中 ${floorHits.length} 楼)</span>` : ''}</div>`
         : '';
@@ -812,11 +943,22 @@ function renderArchiveList() {
               <span class="meta-tag">${escapeHtml(charObj?.name || a.charName || '未命名')} / ${escapeHtml(groupName)}</span>
               <span>${(a.messages || []).length} 楼</span>
             </div>
+            ${noteHitHtml}
             ${snippetHtml}
           </div>
         </article>
       `;
     }).join('');
+
+    container.innerHTML = charOnlyHtml + archiveResultsHtml;
+
+    container.querySelectorAll('[data-search-char-id]').forEach(card => {
+      card.addEventListener('click', () => {
+        searchQuery = '';
+        $('search-archives-input').value = '';
+        openCharacterGroupsView(card.dataset.searchCharId);
+      });
+    });
 
     container.querySelectorAll('[data-search-arch-id]').forEach(card => {
       card.addEventListener('click', () => {
@@ -851,7 +993,7 @@ function renderArchiveList() {
     selectedCharacterId = null;
   }
 
-  // 2. Level 1: Character List View (SillyTavern-inspired square avatar + multi-pin + delete with confirm)
+  // 2. Level 1: Character List View (SillyTavern-inspired square avatar + note + multi-pin + delete with confirm)
   if (!selectedCharacterId) {
     charNavBar.style.display = 'none';
     if (!state.characters || state.characters.length === 0) {
@@ -873,6 +1015,7 @@ function renderArchiveList() {
       const localRxCount = getCharacterLocalRules(c.id).length;
       const initial = (c.name || '角').trim().charAt(0);
       const isPinned = Boolean(c.pinned);
+      const noteText = String(c.note || '').trim();
 
       return `
         <article class="st-char-card ${isPinned ? 'is-pinned' : ''}" data-char-id="${escapeHtml(c.id)}">
@@ -884,6 +1027,7 @@ function renderArchiveList() {
               <h3 class="st-char-name">${escapeHtml(c.name)}</h3>
               ${isPinned ? '<span class="char-pin-badge">置顶</span>' : ''}
             </div>
+            ${noteText ? `<div class="st-char-note" title="${escapeHtml(noteText)}">${escapeHtml(noteText)}</div>` : ''}
             <div class="st-char-stats">
               <span>${charArchives.length} 篇记录</span>
               <span class="stat-dot">·</span>
@@ -892,6 +1036,18 @@ function renderArchiveList() {
             </div>
           </div>
           <div class="st-char-actions">
+            <button
+              type="button"
+              class="char-action-btn note-btn ${noteText ? 'has-note' : ''}"
+              data-note-char="${escapeHtml(c.id)}"
+              title="${noteText ? '编辑角色备注' : '添加角色备注'}"
+              aria-label="编辑角色备注"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"/>
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </button>
             <button
               type="button"
               class="char-action-btn pin-btn ${isPinned ? 'active' : ''}"
@@ -926,6 +1082,14 @@ function renderArchiveList() {
 
     container.querySelectorAll('[data-char-id]').forEach(card => {
       card.addEventListener('click', () => openCharacterGroupsView(card.dataset.charId));
+    });
+
+    container.querySelectorAll('[data-note-char]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ch = getCharacterById(btn.dataset.noteChar);
+        if (ch) openEditCharacterNoteModal(ch);
+      });
     });
 
     container.querySelectorAll('[data-pin-char]').forEach(btn => {
@@ -1006,10 +1170,16 @@ function renderArchiveList() {
     return;
   }
 
-  // 3. Level 2: Inside Character -> Default Group (directly expanded) + Custom Collapsible Groups
+  // 3. Level 2: Inside Character -> All groups (including Default Group) are collapsible; Default Group starts expanded
   const charObj = getCharacterById(selectedCharacterId);
   charNavBar.style.display = 'flex';
   $('char-nav-title').textContent = charObj.name;
+  const noteBtnEl = $('btn-edit-char-note');
+  if (noteBtnEl) {
+    noteBtnEl.title = charObj.note ? `备注：${charObj.note}` : '新增或编辑当前角色备注';
+    noteBtnEl.classList.toggle('btn-toggle', Boolean(charObj.note));
+    noteBtnEl.classList.toggle('on', Boolean(charObj.note));
+  }
 
   const charArchives = state.archives.filter(a => a.characterId === charObj.id);
   const orderedGroups = [...(charObj.groups || [])].sort((a, b) => {
@@ -1020,7 +1190,7 @@ function renderArchiveList() {
 
   container.innerHTML = orderedGroups.map(g => {
     const groupArchives = charArchives.filter(a => a.groupId === g.id);
-    const isCollapsed = !g.isDefault && collapsedArchiveGroupIds.has(g.id);
+    const isCollapsed = collapsedArchiveGroupIds.has(g.id);
     const caret = isCollapsed ? '▸' : '▾';
 
     return `
@@ -1036,7 +1206,7 @@ function renderArchiveList() {
               <button type="button" class="icon-btn" data-rename-grp="${escapeHtml(g.id)}" title="重命名分组">改名</button>
               <button type="button" class="icon-btn" data-del-grp="${escapeHtml(g.id)}" title="删除分组（记录自动移回默认分组）" style="color:var(--danger);">删</button>
             </div>
-          ` : `<span style="font-size:11px; color:var(--accent);">默认展开</span>`}
+          ` : ''}
         </div>
         <div class="group-section-body">
           ${groupArchives.length > 0
@@ -1050,7 +1220,6 @@ function renderArchiveList() {
 
   container.querySelectorAll('[data-toggle-grp]').forEach(head => {
     head.addEventListener('click', () => {
-      if (head.dataset.isDefault === '1') return;
       const gid = head.dataset.toggleGrp;
       if (collapsedArchiveGroupIds.has(gid)) {
         collapsedArchiveGroupIds.delete(gid);
@@ -3052,6 +3221,10 @@ async function initApp() {
   $('btn-back-to-chars').addEventListener('click', () => {
     selectedCharacterId = null;
     renderArchiveList();
+  });
+  $('btn-edit-char-note')?.addEventListener('click', () => {
+    const ch = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;
+    if (ch) openEditCharacterNoteModal(ch);
   });
   $('btn-new-char-group').addEventListener('click', () => {
     const ch = selectedCharacterId ? getCharacterById(selectedCharacterId) : null;

@@ -48,68 +48,70 @@ export const DEFAULT_REGEX_RULES = [
 export const DEFAULT_CSS_THEMES = [
   {
     id: 'css_tavern_warm',
-    name: '酒馆温润美化（默认推荐）',
-    css: `/* 动作与心理描写 */
-.st-em {
+    name: '纸质书温润阅读（默认推荐）',
+    css: `/* 动作与心理描写（克制柔和） */
+:where(.st-em) {
   font-style: normal;
-  color: rgba(215, 198, 178, 0.76);
+  opacity: 0.78;
 }
 
-/* 对话台词高亮 */
-.st-quote {
-  color: #f0a868;
+/* 对话台词高亮（日间低饱和暗绯红 / 夜间柔砖红，随外观面板联动） */
+:where(.st-quote) {
+  color: var(--reader-quote-color, #9c3d38);
   font-weight: 500;
 }
 
 /* 思维链折叠栏 */
-details.st-cot {
+:where(details.st-cot) {
   margin: 0 0 12px;
-  border: 1px solid rgba(223, 140, 73, 0.24);
-  background: rgba(223, 140, 73, 0.06);
+  border: 1px solid var(--border-subtle, rgba(140, 130, 120, 0.22));
+  background: rgba(128, 128, 138, 0.07);
   border-radius: 8px;
-  font-size: 13px;
+  font-size: 0.86em;
+  line-height: 1.65;
   overflow: hidden;
 }
-details.st-cot summary {
+:where(details.st-cot summary) {
   padding: 6px 11px;
   cursor: pointer;
-  color: #df8c49;
+  color: var(--text-secondary, #8c96a6);
   font-weight: 600;
   user-select: none;
 }
-details.st-cot .st-cot-body {
+:where(details.st-cot .st-cot-body) {
   padding: 8px 12px 10px;
-  border-top: 1px dashed rgba(223, 140, 73, 0.2);
-  color: rgba(220, 215, 205, 0.75);
-  font-size: 12.5px;
-  line-height: 1.6;
+  border-top: 1px dashed var(--border-subtle, rgba(140, 130, 120, 0.2));
+  opacity: 0.82;
+  font-size: 0.94em;
+  line-height: 1.65;
   white-space: pre-wrap;
 }
 
-/* 状态栏卡片 */
-.st-status-card {
+/* 内置状态栏卡片 */
+:where(.st-status-card) {
   margin-top: 12px;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px;
   padding: 10px 12px;
-  background: linear-gradient(135deg, rgba(38, 42, 52, 0.92), rgba(28, 31, 38, 0.95));
-  border: 1px solid rgba(223, 140, 73, 0.28);
+  background: rgba(128, 128, 138, 0.08);
+  border: 1px solid var(--border-subtle, rgba(140, 130, 120, 0.22));
   border-radius: 9px;
-  font-size: 12.5px;
+  font-size: 0.84em;
+  line-height: 1.5;
 }
-.st-status-item {
+:where(.st-status-item) {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.st-status-item .k {
-  font-size: 11px;
-  color: rgba(223, 140, 73, 0.85);
+:where(.st-status-item .k) {
+  font-size: 0.88em;
+  color: var(--reader-quote-color, #9c3d38);
+  opacity: 0.88;
   letter-spacing: 0.04em;
 }
-.st-status-item .v {
-  color: #f3efe8;
+:where(.st-status-item .v) {
   font-weight: 600;
 }`,
   },
