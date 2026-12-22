@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>酒馆归档箱 · ST Vault — 正则与 CSS 聊天记录管理</title>
+  <meta name="description" content="专为 SillyTavern 酒馆聊天记录打造的本地归档管理软件，支持直接/表面双模式正则处理、Shadow DOM 隔离 CSS 渲染与整库备份导出。" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Navigation Rail / Bottom Bar -->
+    <nav class="side-rail" aria-label="主导航">
+      <div class="brand-mark" title="酒馆归档箱 ST Vault">SV</div>
+
+      <button class="nav-btn active" id="nav-library" data-target="view-library" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>归档库</span>
+      </button>
+
+      <button class="nav-btn" id="nav-regex" data-target="view-regex" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M17 3v10"/><path d="m12.67 5.5 8.66 5"/><path d="m12.67 10.5 8.66-5"/><path d="M9 17a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2z"/></svg>
+        <span>正则</span>
+      </button>
+
+      <button class="nav-btn" id="nav-css" data-target="view-css" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/></svg>
+        <span>CSS</span>
+      </button>
+
+      <button class="nav-btn" id="nav-sync" data-target="view-sync" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span>备份/传输 <i class="receiver-pill-mini" id="nav-receiver-dot"></i></span>
+      </button>
+
+      <div class="rail-spacer"></div>
+
+      <button class="nav-btn" id="btn-theme-toggle" type="button" title="切换日间/夜间主题">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <span id="theme-label">夜间</span>
+      </button>
+    </nav>
+
+    <!-- Main Content Workspace -->
+    <main class="workspace">
+      <!-- 1. LIBRARY & READER VIEW -->
+      <section class="view-pane active" id="view-library" data-mobile-detail="false">
+        <!-- Left Column: Character List <-> Character Groups & Archives -->
+        <aside class="library-list-col">
+          <header class="col-header">
+            <h1 class="col-title">酒馆归档箱</h1>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm" id="btn-goto-backup" type="button" title="前往换机全量配置备份与导出">换机备份</button>
+              <button class="btn btn-sm" id="btn-quick-import" type="button" title="导入聊天记录文件">导入</button>
+              <button class="btn btn-sm btn-primary" id="btn-new-archive" type="button">+ 新建</button>
+            </div>
+          </header>
+
+          <div class="search-filter-bar">
+            <input
+              type="search"
+              id="search-archives-input"
+              class="input-field"
+              placeholder="搜索角色、分组、记录标题或正文..."
+              aria-label="搜索归档"
+            />
+            <!-- Sub-bar shown when drilled into a Character -->
+            <div class="char-nav-bar" id="char-nav-bar" style="display:none;">
+              <button class="btn btn-sm" id="btn-back-to-chars" type="button">← 全部角色</button>
+              <span class="char-nav-title" id="char-nav-title"></span>
+              <button class="btn btn-sm" id="btn-new-char-group" type="button">+ 分组</button>
+            </div>
+          </div>
+
+          <div class="archive-list" id="archive-list-container"></div>
+        </aside>
+
+        <!-- Right Reader Pane -->
+        <div class="reader-col" id="reader-col">
+          <!-- Compact Single-Row Top Bar -->
+          <header class="reader-topbar" id="reader-topbar">
+            <div class="reader-title-group">
+              <button class="btn btn-sm mobile-back-btn" id="btn-mobile-back" type="button">← 列表</button>
+              <div id="reader-doc-title" style="font-weight:650; font-size:14.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">选择一篇记录</div>
+            </div>
+
+            <div class="reader-quick-btns">
+              <button class="btn btn-sm" id="btn-toggle-inpage-search" type="button" title="在当前文章内查找文字">🔍</button>
+              <button class="btn btn-sm" id="btn-quick-regex-drawer" type="button" title="查看并快速开关/编辑对当前记录生效的所有正则">正则</button>
+              <button class="btn btn-sm btn-toggle on" id="btn-toggle-surface" type="button" title="开关表面处理正则（不修改原文）">
+                表面: 开
+              </button>
+              <button class="btn btn-sm" id="btn-enter-immersive" type="button" title="隐藏所有顶栏与底栏，进入全屏沉浸阅读">
+                沉浸
+              </button>
+              <button class="btn btn-sm" id="btn-toggle-ops-drawer" type="button" aria-expanded="false" title="折叠或展开操作台">
+                操作台 ▾
+              </button>
+            </div>
+          </header>
+
+          <!-- In-Page Search Bar (Toggleable) -->
+          <div class="inpage-search-bar" id="inpage-search-bar" style="display:none;">
+            <input
+              type="search"
+              id="inpage-search-input"
+              class="input-field"
+              placeholder="文内查找关键词..."
+              aria-label="文内查找"
+            />
+            <span class="inpage-search-count" id="inpage-search-count">0/0</span>
+            <button class="btn btn-sm" id="btn-inpage-prev" type="button" title="上一个匹配">↑</button>
+            <button class="btn btn-sm" id="btn-inpage-next" type="button" title="下一个匹配">↓</button>
+            <button class="icon-btn" id="btn-inpage-close" type="button" title="关闭文内查找">✕</button>
+          </div>
+
+          <!-- Collapsible Operation Deck -->
+          <div class="reader-ops-drawer" id="reader-ops-drawer">
+            <div class="reader-ops-row">
+              <div id="reader-doc-subtitle" style="font-size:12px; color:var(--text-secondary);"></div>
+              <div class="pipeline-badges" id="reader-pipeline-badges"></div>
+            </div>
+
+            <div class="reader-ops-row">
+              <div class="reader-actions" id="reader-actions-bar">
+                <button class="btn btn-sm" id="btn-run-direct" type="button" title="对当前记录执行已启用的【直接处理】正则（永久改写原文）">
+                  执行直接处理
+                </button>
+                <button class="btn btn-sm" id="btn-toggle-viewmode" type="button" title="切换气泡楼层或连续小说模式">
+                  视图: 楼层
+                </button>
+                <button class="btn btn-sm" id="btn-font-smaller" type="button" title="调小阅读字号">A-</button>
+                <span id="reader-font-readout" style="font-size:12px; color:var(--text-muted); min-width:32px; text-align:center;">15px</span>
+                <button class="btn btn-sm" id="btn-font-larger" type="button" title="调大阅读字号">A+</button>
+                <button class="btn btn-sm" id="btn-doc-settings" type="button">归档设置</button>
+                <button class="btn btn-sm" id="btn-add-floor" type="button">+ 楼层</button>
+              </div>
+
+              <div style="display:flex; align-items:center; gap:6px;">
+                <label for="reader-css-select" style="font-size:12px; color:var(--text-secondary); white-space:nowrap;">CSS:</label>
+                <select id="reader-css-select" class="select-field" style="width:auto; padding:3px 8px; font-size:12px;"></select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Floating Capsule to Exit Fullscreen Immersive Mode -->
+          <button class="immersive-exit-fab" id="btn-exit-immersive" type="button" title="退出沉浸阅读模式">
+            ✕ 退出沉浸
+          </button>
+
+          <!-- Collapsible Floor Jumper Widget -->
+          <div class="floor-jumper-widget" id="floor-jumper-widget" style="display:none;">
+            <div class="floor-jumper-popover" id="floor-jumper-popover">
+              <div class="floor-jumper-head">
+                <span class="floor-jumper-readout" id="floor-jumper-readout">#1 / 1</span>
+                <button type="button" class="icon-btn" id="btn-jumper-close" title="收起跳转助手">✕</button>
+              </div>
+              <input
+                type="range"
+                id="floor-jumper-slider"
+                class="floor-jumper-slider"
+                min="1"
+                max="1"
+                value="1"
+                aria-label="拖动跳转到指定楼层"
+              />
+              <div class="floor-jumper-actions">
+                <button type="button" class="btn btn-sm" id="btn-floor-prev" style="flex:1;">← 上一层</button>
+                <button type="button" class="btn btn-sm" id="btn-floor-next" style="flex:1;">下一层 →</button>
+              </div>
+            </div>
+            <button type="button" class="floor-jumper-fab" id="btn-jumper-toggle" title="展开楼层跳转助手">
+              <span id="floor-jumper-fab-label">#1/1</span>
+            </button>
+          </div>
+
+          <div class="reader-scroll" id="reader-scroll-container">
+            <div class="reader-stream" id="reader-stream"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. REGEX STUDIO VIEW -->
+      <section class="view-pane" id="view-regex">
+        <div class="studio-page">
+          <div class="studio-container">
+            <div class="section-card">
+              <div class="section-head">
+                <div>
+                  <h2>正则处理工坊（全局 / 角色局部 + 分组管理）</h2>
+                  <p class="section-desc">
+                    <strong>全局正则</strong>对所有记录生效；<strong>角色局部正则</strong>仅对该角色下记录生效（随酒馆导入的局部正则均支持独立开关、编辑、移入分组与删除）。
+                  </p>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <button class="btn btn-sm" id="btn-new-regex-group" type="button">+ 新建正则分组</button>
+                  <button class="btn btn-sm" id="btn-import-st-regex" type="button">导入酒馆正则 JSON</button>
+                  <button class="btn btn-sm" id="btn-export-regex" type="button">导出当前正则</button>
+                  <button class="btn btn-sm btn-primary" id="btn-new-regex" type="button">+ 新建正则规则</button>
+                </div>
+              </div>
+
+              <!-- Scope Switcher: Global vs Character Local -->
+              <div class="regex-scope-bar">
+                <div class="folder-chips" id="regex-scope-tabs" style="padding-bottom:0;">
+                  <button class="chip active" data-bind="global" type="button">全局正则</button>
+                  <button class="chip" data-bind="character" type="button">角色局部正则</button>
+                </div>
+                <div id="regex-char-picker-wrap" style="display:none; align-items:center; gap:6px; flex:1; min-width:180px;">
+                  <label for="regex-char-select" style="font-size:12px; color:var(--text-secondary); white-space:nowrap;">当前角色:</label>
+                  <select id="regex-char-select" class="select-field" style="padding:4px 8px; font-size:12.5px;"></select>
+                </div>
+              </div>
+
+              <div class="folder-chips" style="margin-bottom:12px;" id="regex-filter-tabs">
+                <button class="chip active" data-filter="all" type="button">全部模式</button>
+                <button class="chip" data-filter="surface" type="button">表面处理（仅显示层）</button>
+                <button class="chip" data-filter="direct" type="button">直接处理（修改原文）</button>
+              </div>
+
+              <div class="rule-list" id="regex-rule-list"></div>
+            </div>
+
+            <!-- Live Regex Sandbox -->
+            <div class="section-card">
+              <div class="section-head">
+                <div>
+                  <h2>实时正则 + CSS 试炼场</h2>
+                  <p class="section-desc">粘贴任意一段酒馆消息，实时检验当前启用的正则管道与 Shadow DOM CSS 渲染效果。</p>
+                </div>
+                <button class="btn btn-sm" id="btn-reset-sandbox" type="button">填入酒馆测试样板</button>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label class="form-label" for="sandbox-raw-input">原始文本 (Raw Text)</label>
+                  <textarea id="sandbox-raw-input" class="textarea-field code-editor" rows="9"></textarea>
+                </div>
+                <div>
+                  <div class="form-label">经过表面正则 + CSS 隔离渲染后</div>
+                  <div id="sandbox-preview-host" style="background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:14px; min-height:192px;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. CSS RENDER STUDIO VIEW -->
+      <section class="view-pane" id="view-css">
+        <div class="studio-page">
+          <div class="studio-container">
+            <div class="section-card">
+              <div class="section-head">
+                <div>
+                  <h2>CSS 渲染样式库（Shadow DOM 隔离）</h2>
+                  <p class="section-desc">
+                    所有聊天楼层均在独立的 <code>ShadowRoot</code> 中渲染。角色卡状态栏、前端 HTML 卡片或你编写的自定义 CSS 不会污染软件自身界面。
+                  </p>
+                </div>
+                <div style="display:flex; gap:8px;">
+                  <button class="btn btn-sm" id="btn-new-css-theme" type="button">+ 新建 CSS 方案</button>
+                  <button class="btn btn-sm btn-danger" id="btn-delete-css-theme" type="button">删除当前方案</button>
+                </div>
+              </div>
+
+              <div class="grid-2" style="margin-bottom:12px;">
+                <div class="form-group" style="margin-bottom:0;">
+                  <label class="form-label" for="css-theme-selector">选择要编辑/设为默认的方案</label>
+                  <select id="css-theme-selector" class="select-field"></select>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                  <label class="form-label" for="css-theme-name-input">方案名称</label>
+                  <input id="css-theme-name-input" type="text" class="input-field" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="css-code-editor">自定义 CSS 代码（自动注入每层楼的隔离渲染容器）</label>
+                <textarea id="css-code-editor" class="textarea-field code-editor" rows="15" spellcheck="false"></textarea>
+                <span class="form-hint">内置常用类名：<code>.st-msg</code>（正文根容器）、<code>.st-em</code>（*动作描写*）、<code>.st-quote</code>（“对话台词”）、<code>details.st-cot</code>（折叠思维链）、<code>.st-status-card</code>（状态栏卡片）。</span>
+              </div>
+
+              <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button class="btn btn-primary" id="btn-save-css-theme" type="button">保存并应用 CSS 方案</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. FULL MIGRATION BACKUP & TRANSFER VIEW -->
+      <section class="view-pane" id="view-sync">
+        <div class="studio-page">
+          <div class="studio-container">
+            <!-- Web Preview Download Hub (Hidden automatically inside installed Android APK) -->
+            <div class="section-card" id="preview-download-card" style="display:none; border-color:hsla(28, 70%, 56%, 0.45);">
+              <div class="section-head" style="margin-bottom:10px;">
+                <div>
+                  <h2>获取安卓 APK 安装包与配套酒馆扩展</h2>
+                  <p class="section-desc">
+                    针对手机端预览沙盒限制，同时提供<strong>「手机系统分享存文件」</strong>与<strong>「浏览器外跳下载」</strong>双通道（若预览内点击无响应，请优先点「系统分享存文件」）。
+                  </p>
+                </div>
+              </div>
+              <div style="display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                  <button class="btn btn-primary" id="btn-share-apk" type="button">手机系统分享保存 APK（推荐）</button>
+                  <a class="btn" id="link-dl-apk" href="/downloads/st-vault-v1.0.0.apk" target="_blank" rel="noopener" style="text-decoration:none;">
+                    浏览器新窗口下载 APK
+                  </a>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                  <button class="btn" id="btn-share-ext" type="button">手机系统分享保存酒馆扩展 (.zip)</button>
+                  <a class="btn" id="link-dl-ext" href="/downloads/st-vault-exporter-extension.zip" target="_blank" rel="noopener" style="text-decoration:none;">
+                    浏览器新窗口下载扩展 (.zip)
+                  </a>
+                </div>
+              </div>
+            </div>
+
+            <!-- PROMINENT #1: Full Local Config + Regex + CSS + Messages Migration Export & Restore -->
+            <div class="section-card" style="border-color:hsla(28, 70%, 56%, 0.32);">
+              <div class="section-head">
+                <div>
+                  <h2>换机迁移 · 本地全部配置与消息导出 / 还原</h2>
+                  <p class="section-desc">
+                    一键将本地<strong>所有的正则规则（全局 + 随附快照）、所有 CSS 渲染方案、全部聊天消息与楼层分支、文件夹分类及阅读偏好配置</strong>全部打包导出，新手机导入即可 100% 还原。
+                  </p>
+                </div>
+              </div>
+
+              <div id="vault-stats-box" style="background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:13px 15px; margin-bottom:14px; font-size:13px; color:var(--text-secondary);"></div>
+
+              <div style="display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <button class="btn btn-primary" id="btn-export-all-vault" type="button">一键导出全部数据（消息+正则+CSS+配置）</button>
+                  <button class="btn" id="btn-share-all-vault" type="button">系统分享导出全部数据（手机防拦截）</button>
+                  <button class="btn" id="btn-export-config-only" type="button">仅导出本地配置（全部正则+CSS+设置）</button>
+                  <button class="btn" id="btn-text-backup-modal" type="button">复制/粘贴备份码（免文件迁移）</button>
+                </div>
+
+                <div style="display:flex; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--border-subtle);">
+                  <button class="btn" id="btn-import-merge-vault" type="button">导入备份文件（合并保留现有数据）</button>
+                  <button class="btn btn-danger" id="btn-import-replace-vault" type="button">导入备份文件（全量覆盖还原）</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Case A: Local Direct Receiver -->
+            <div class="section-card">
+              <div class="section-head">
+                <div>
+                  <h2>情况 A：本机酒馆一键直传接收端</h2>
+                  <p class="section-desc">
+                    配合同机运行的酒馆（如 Termux <code>127.0.0.1:8000</code>）与配套酒馆扩展使用。仅在开启开关且软件打开时监听本机 <code>127.0.0.1:9527</code>，平时零后台耗电，绕过手机剪贴板字数上限。
+                  </p>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <span class="badge" id="receiver-status-badge">未开启</span>
+                  <button class="btn btn-primary" id="btn-toggle-receiver" type="button">开启本地接收</button>
+                </div>
+              </div>
+
+              <div style="background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:13px 15px; display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px;">
+                  <span>本地接收地址：<code style="font-family:var(--font-mono); color:var(--accent);">http://127.0.0.1:9527/api/import</code></span>
+                  <button class="btn btn-sm" id="btn-simulate-st-push" type="button">模拟酒馆推送一条测试对话</button>
+                </div>
+                <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+                  <input type="checkbox" id="chk-auto-direct-on-import" />
+                  <span>新记录入库时，自动执行所有已启用的【直接处理】正则</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Case B: File Import -->
+            <div class="section-card">
+              <div class="section-head">
+                <div>
+                  <h2>情况 B：从文件导入单篇聊天记录</h2>
+                  <p class="section-desc">
+                    兼容酒馆扩展导出的 <code>.stbox.json</code> 归档包、酒馆原生导出的 <code>.jsonl</code> 聊天记录，以及普通 <code>.txt</code> / <code>.md</code> 文本文件。
+                  </p>
+                </div>
+                <button class="btn btn-primary" id="btn-import-single-file" type="button">选择聊天文件导入</button>
+              </div>
+              <div class="grid-2">
+                <div class="form-group" style="margin-bottom:0;">
+                  <label class="form-label" for="import-default-folder">导入后默认归入分类</label>
+                  <input type="text" id="import-default-folder" class="input-field" value="酒馆归档" />
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                  <label class="form-label" for="import-fallback-user"><code>.jsonl</code> 缺省用户人设名 ({{user}})</label>
+                  <input type="text" id="import-fallback-user" class="input-field" value="User" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Hidden File Inputs -->
+  <input type="file" id="file-input-archive" accept=".json,.jsonl,.txt,.md,.stbox" style="display:none;" multiple />
+  <input type="file" id="file-input-st-regex" accept=".json" style="display:none;" multiple />
+  <input type="file" id="file-input-full-vault" accept=".json" style="display:none;" />
+
+  <!-- Universal Modal -->
+  <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">编辑</h3>
+        <button class="icon-btn" id="modal-close-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

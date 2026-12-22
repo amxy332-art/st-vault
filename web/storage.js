@@ -1,0 +1,940 @@
+/* ==========================================================================
+   ST Vault — Persistence Layer (Schema v2 + v1 Auto-Migration),
+   3-Level Archive Hierarchy (Character > Group > Archive),
+   Global/Character Regex + Regex Groups, & v2 Importers / Full-Vault Backup
+   ========================================================================== */
+
+import { DEFAULT_REGEX_RULES, DEFAULT_CSS_THEMES, createSampleArchive } from './presets.js';
+import { normalizeImportedRegexRules } from './engine.js';
+
+export const DEFAULT_GROUP_NAME = '默认分组';
+
+const DB_NAME = 'st_vault_indexeddb';
+const STORE_NAME = 'kv_store';
+const STATE_KEY = 'vault_state_v1';
+
+function genId(prefix) {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function normKey(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
+function createDefaultGroup(charId) {
+  return {
+    id: `grp_def_${charId}`,
+    name: DEFAULT_GROUP_NAME,
+    isDefault: true,
+    order: 0,
+  };
+}
+
+function normalizeCharacter(charObj) {
+  const id = charObj?.id || genId('char');
+  const name = String(charObj?.name || '未命名角色').trim() || '未命名角色';
+  const rawGroups = Array.isArray(charObj?.groups) ? charObj.groups : [];
+  const groups = [];
+  let defaultGroup = null;
+
+  for (let i = 0; i < rawGroups.length; i++) {
+    const g = rawGroups[i];
+    if (!g || typeof g !== 'object') continue;
+    const isDef = Boolean(g.isDefault) || g.id === charObj?.defaultGroupId;
+    const item = {
+      id: g.id || (isDef ? `grp_def_${id}` : genId('grp')),
+      name: isDef ? DEFAULT_GROUP_NAME : (String(g.name || '未命名分组').trim() || '未命名分组'),
+      isDefault: isDef,
+      order: typeof g.order === 'number' ? g.order : i,
+    };
+    if (isDef && !defaultGroup) {
+      defaultGroup = item;
+    } else if (!isDef) {
+      groups.push(item);
+    }
+  }
+
+  if (!defaultGroup) {
+    defaultGroup = createDefaultGroup(id);
+  }
+  defaultGroup.order = 0;
+
+  const sortedCustom = groups
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((g, idx) => ({ ...g, isDefault: false, order: idx + 1 }));
+
+  return {
+    id,
+    name,
+    avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
+    defaultGroupId: defaultGroup.id,
+    groups: [defaultGroup, ...sortedCustom],
+    createdAt: charObj?.createdAt || Date.now(),
+    updatedAt: charObj?.updatedAt || Date.now(),
+  };
+}
+
+function createBaseSettings() {
+  return {
+    theme: 'dark',
+    surfaceEnabled: true,
+    viewMode: 'floor',
+    defaultCssThemeId: 'css_tavern_warm',
+    autoDirectOnImport: false,
+    defaultImportFolder: DEFAULT_GROUP_NAME,
+    fallbackUserName: 'User',
+    readerFontSize: 15,
+    opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
+  };
+}
+
+function createInitialState() {
+  const sample = createSampleArchive();
+  return migrateV1ToV2({
+    type: 'st_vault_full_backup',
+    version: 1,
+    settings: createBaseSettings(),
+    regexRules: structuredClone(DEFAULT_REGEX_RULES),
+    cssThemes: structuredClone(DEFAULT_CSS_THEMES),
+    archives: [sample],
+  });
+}
+
+/* -------------------- Character & Group CRUD Helpers -------------------- */
+
+export function ensureCharacter(state, charName, avatar = '') {
+  const cleanName = String(charName || '').trim() || '未命名角色';
+  const key = normKey(cleanName);
+  let found = (state.characters || []).find(c => normKey(c.name) === key);
+
+  if (!found) {
+    const id = genId('char');
+    const defGroup = createDefaultGroup(id);
+    found = {
+      id,
+      name: cleanName,
+      avatar: avatar || '',
+      defaultGroupId: defGroup.id,
+      groups: [defGroup],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    state.characters.push(found);
+  } else if (avatar && !found.avatar) {
+    found.avatar = avatar;
+    found.updatedAt = Date.now();
+  }
+  return found;
+}
+
+export function ensureCharacterGroup(character, groupName) {
+  if (!character) return null;
+  const clean = String(groupName || '').trim();
+  if (!clean || clean === DEFAULT_GROUP_NAME) {
+    return character.defaultGroupId;
+  }
+  const key = normKey(clean);
+  let found = (character.groups || []).find(g => normKey(g.name) === key);
+  if (!found) {
+    found = {
+      id: genId('grp'),
+      name: clean,
+      isDefault: false,
+      order: (character.groups || []).length,
+    };
+    character.groups.push(found);
+    character.updatedAt = Date.now();
+  }
+  return found.id;
+}
+
+export function createCharacterGroup(character, groupName) {
+  const clean = String(groupName || '').trim();
+  if (!character || !clean || clean === DEFAULT_GROUP_NAME) return null;
+  const key = normKey(clean);
+  const dup = character.groups.find(g => normKey(g.name) === key);
+  if (dup) return dup;
+  const group = {
+    id: genId('grp'),
+    name: clean,
+    isDefault: false,
+    order: character.groups.length,
+  };
+  character.groups.push(group);
+  character.updatedAt = Date.now();
+  return group;
+}
+
+export function renameCharacterGroup(character, groupId, newName) {
+  const clean = String(newName || '').trim();
+  if (!character || !clean) return false;
+  const group = character.groups.find(g => g.id === groupId);
+  if (!group || group.isDefault) return false;
+  group.name = clean;
+  character.updatedAt = Date.now();
+  return true;
+}
+
+export function deleteCharacterGroup(state, characterId, groupId) {
+  const character = state.characters.find(c => c.id === characterId);
+  if (!character) return false;
+  const group = character.groups.find(g => g.id === groupId);
+  if (!group || group.isDefault) return false;
+
+  // Move all archives inside deleted group back to default group so nothing is lost
+  for (const arch of state.archives) {
+    if (arch.characterId === characterId && arch.groupId === groupId) {
+      arch.groupId = character.defaultGroupId;
+      arch.updatedAt = Date.now();
+    }
+  }
+
+  character.groups = character.groups
+    .filter(g => g.id !== groupId)
+    .map((g, idx) => ({ ...g, order: idx }));
+  character.updatedAt = Date.now();
+  return true;
+}
+
+export function moveArchive(state, archiveId, targetCharacterId, targetGroupId) {
+  const archive = state.archives.find(a => a.id === archiveId);
+  const targetChar = state.characters.find(c => c.id === targetCharacterId);
+  if (!archive || !targetChar) return false;
+
+  const validGroup = targetChar.groups.some(g => g.id === targetGroupId)
+    ? targetGroupId
+    : targetChar.defaultGroupId;
+
+  archive.characterId = targetChar.id;
+  archive.groupId = validGroup;
+  archive.updatedAt = Date.now();
+  return true;
+}
+
+/* -------------------- Regex Scope & Group Helpers -------------------- */
+
+function regexSignature(rule) {
+  return `${rule.characterId || ''}||${rule.findRegex || ''}||${rule.replaceString || ''}||${rule.scope || 'all'}`;
+}
+
+export function mergeCharacterRegexRules(state, characterId, incomingRules = []) {
+  if (!characterId || !Array.isArray(incomingRules) || incomingRules.length === 0) {
+    return 0;
+  }
+  const normalized = normalizeImportedRegexRules(incomingRules, {
+    bindType: 'character',
+    characterId,
+    groupId: null,
+    source: 'imported',
+  });
+
+  const existingSigs = new Set(
+    state.regexRules
+      .filter(r => r.bindType === 'character' && r.characterId === characterId)
+      .map(regexSignature)
+  );
+
+  let added = 0;
+  for (const rule of normalized) {
+    rule.bindType = 'character';
+    rule.characterId = characterId;
+    rule.groupId = rule.groupId || null;
+    rule.source = rule.source || 'imported';
+    const sig = regexSignature(rule);
+    if (!existingSigs.has(sig)) {
+      rule.order = state.regexRules.length;
+      state.regexRules.push(rule);
+      existingSigs.add(sig);
+      added++;
+    }
+  }
+  return added;
+}
+
+export function createRegexGroup(state, { name, bindType = 'global', characterId = null }) {
+  const clean = String(name || '').trim();
+  if (!clean) return null;
+  const scopedType = bindType === 'character' ? 'character' : 'global';
+  const charId = scopedType === 'character' ? (characterId || null) : null;
+
+  const dup = state.regexGroups.find(
+    g => g.bindType === scopedType && g.characterId === charId && normKey(g.name) === normKey(clean)
+  );
+  if (dup) return dup;
+
+  const group = {
+    id: genId('rgrp'),
+    name: clean,
+    bindType: scopedType,
+    characterId: charId,
+    order: state.regexGroups.length,
+  };
+  state.regexGroups.push(group);
+  return group;
+}
+
+export function renameRegexGroup(state, groupId, newName) {
+  const clean = String(newName || '').trim();
+  if (!clean) return false;
+  const g = state.regexGroups.find(x => x.id === groupId);
+  if (!g) return false;
+  g.name = clean;
+  return true;
+}
+
+export function deleteRegexGroup(state, groupId) {
+  const exists = state.regexGroups.some(g => g.id === groupId);
+  if (!exists) return false;
+  // Move rules inside deleted group back to "未分组" (null)
+  for (const r of state.regexRules) {
+    if (r.groupId === groupId) {
+      r.groupId = null;
+    }
+  }
+  state.regexGroups = state.regexGroups.filter(g => g.id !== groupId);
+  return true;
+}
+
+/* -------------------- Schema v1 -> v2 Lossless Migration -------------------- */
+
+function normalizeRegexRuleItem(rule, idx, validCharIds, validGroupIds) {
+  if (!rule || typeof rule !== 'object' || !rule.findRegex) return null;
+  const isChar = rule.bindType === 'character' && rule.characterId && validCharIds.has(rule.characterId);
+  const bindType = isChar ? 'character' : 'global';
+  const characterId = isChar ? rule.characterId : null;
+  const groupId = rule.groupId && validGroupIds.has(rule.groupId) ? rule.groupId : null;
+
+  return {
+    id: rule.id || genId('rx'),
+    name: String(rule.name || rule.scriptName || '未命名正则'),
+    findRegex: String(rule.findRegex),
+    replaceString: String(rule.replaceString ?? ''),
+    trimStrings: Array.isArray(rule.trimStrings) ? rule.trimStrings : [],
+    mode: rule.mode === 'direct' ? 'direct' : 'surface',
+    scope: rule.scope === 'ai' || rule.scope === 'user' ? rule.scope : 'all',
+    enabled: rule.enabled !== undefined ? Boolean(rule.enabled) : !Boolean(rule.disabled),
+    bindType,
+    characterId,
+    groupId,
+    source: rule.source === 'imported' ? 'imported' : 'manual',
+    order: typeof rule.order === 'number' ? rule.order : idx,
+  };
+}
+
+export function migrateV1ToV2(raw) {
+  const settings = { ...createBaseSettings(), ...(raw?.settings || {}) };
+  const cssThemes = Array.isArray(raw?.cssThemes) && raw.cssThemes.length > 0
+    ? raw.cssThemes
+    : structuredClone(DEFAULT_CSS_THEMES);
+
+  const v2 = {
+    type: 'st_vault_full_backup',
+    version: 2,
+    settings,
+    characters: [],
+    archives: [],
+    regexGroups: [],
+    regexRules: [],
+    cssThemes,
+  };
+
+  // 1. Migrate legacy global regex rules into bindType: 'global', groupId: null
+  const rawGlobalRules = Array.isArray(raw?.regexRules) ? raw.regexRules : structuredClone(DEFAULT_REGEX_RULES);
+  rawGlobalRules.forEach((r, idx) => {
+    if (!r || !r.findRegex) return;
+    v2.regexRules.push({
+      id: r.id || genId('rx'),
+      name: String(r.name || r.scriptName || '未命名正则'),
+      findRegex: String(r.findRegex),
+      replaceString: String(r.replaceString ?? ''),
+      trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
+      mode: r.mode === 'direct' ? 'direct' : 'surface',
+      scope: r.scope === 'ai' || r.scope === 'user' ? r.scope : 'all',
+      enabled: r.enabled !== undefined ? Boolean(r.enabled) : !Boolean(r.disabled),
+      bindType: 'global',
+      characterId: null,
+      groupId: null,
+      source: r.source === 'imported' ? 'imported' : 'manual',
+      order: idx,
+    });
+  });
+
+  // 2. Migrate legacy archives into Character -> Default Group -> Archive
+  const rawArchives = Array.isArray(raw?.archives) ? raw.archives : [];
+  for (const arch of rawArchives) {
+    if (!arch || typeof arch !== 'object') continue;
+    const charName = String(arch.charName || '未命名角色').trim() || '未命名角色';
+    const charObj = ensureCharacter(v2, charName, arch.charAvatar || '');
+
+    // Lift legacy archive.snapshotRegex into first-class character-scoped regex rules
+    if (Array.isArray(arch.snapshotRegex) && arch.snapshotRegex.length > 0) {
+      mergeCharacterRegexRules(v2, charObj.id, arch.snapshotRegex);
+    }
+
+    v2.archives.push({
+      id: arch.id || genId('arch'),
+      characterId: charObj.id,
+      groupId: charObj.defaultGroupId,
+      title: arch.title || `${charName} · 聊天归档`,
+      charName,
+      userName: arch.userName || settings.fallbackUserName || 'User',
+      cssThemeId: arch.cssThemeId || '',
+      customCss: arch.customCss || '',
+      createdAt: arch.createdAt || Date.now(),
+      updatedAt: arch.updatedAt || Date.now(),
+      messages: Array.isArray(arch.messages) ? arch.messages : [],
+    });
+  }
+
+  return v2;
+}
+
+export function normalizeVaultState(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return createInitialState();
+  }
+
+  // Trigger lossless migration if v1 state or missing characters array
+  if (!raw.version || raw.version < 2 || !Array.isArray(raw.characters)) {
+    return migrateV1ToV2(raw);
+  }
+
+  const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
+  const cssThemes = Array.isArray(raw.cssThemes) && raw.cssThemes.length > 0
+    ? raw.cssThemes
+    : structuredClone(DEFAULT_CSS_THEMES);
+
+  const characters = raw.characters
+    .filter(c => c && typeof c === 'object')
+    .map(normalizeCharacter);
+
+  const state = {
+    type: 'st_vault_full_backup',
+    version: 2,
+    settings,
+    characters,
+    archives: [],
+    regexGroups: [],
+    regexRules: [],
+    cssThemes,
+  };
+
+  const charMap = new Map(state.characters.map(c => [c.id, c]));
+
+  // Normalize archives and guarantee every archive belongs to a valid Character & Group
+  const rawArchives = Array.isArray(raw.archives) ? raw.archives : [];
+  for (const arch of rawArchives) {
+    if (!arch || typeof arch !== 'object') continue;
+    let charObj = arch.characterId ? charMap.get(arch.characterId) : null;
+    if (!charObj) {
+      charObj = ensureCharacter(state, arch.charName || '未命名角色', arch.charAvatar || '');
+      charMap.set(charObj.id, charObj);
+    }
+    const validGroupId = charObj.groups.some(g => g.id === arch.groupId)
+      ? arch.groupId
+      : charObj.defaultGroupId;
+
+    state.archives.push({
+      id: arch.id || genId('arch'),
+      characterId: charObj.id,
+      groupId: validGroupId,
+      title: arch.title || `${charObj.name} · 聊天归档`,
+      charName: arch.charName || charObj.name,
+      userName: arch.userName || settings.fallbackUserName || 'User',
+      cssThemeId: arch.cssThemeId || '',
+      customCss: arch.customCss || '',
+      createdAt: arch.createdAt || Date.now(),
+      updatedAt: arch.updatedAt || Date.now(),
+      messages: Array.isArray(arch.messages) ? arch.messages : [],
+    });
+  }
+
+  const validCharIds = new Set(state.characters.map(c => c.id));
+
+  // Normalize regexGroups
+  const rawRegexGroups = Array.isArray(raw.regexGroups) ? raw.regexGroups : [];
+  rawRegexGroups.forEach((g, idx) => {
+    if (!g || typeof g !== 'object' || !g.name) return;
+    const isChar = g.bindType === 'character' && g.characterId && validCharIds.has(g.characterId);
+    state.regexGroups.push({
+      id: g.id || genId('rgrp'),
+      name: String(g.name).trim(),
+      bindType: isChar ? 'character' : 'global',
+      characterId: isChar ? g.characterId : null,
+      order: typeof g.order === 'number' ? g.order : idx,
+    });
+  });
+
+  const validGroupIds = new Set(state.regexGroups.map(g => g.id));
+
+  // Normalize regexRules
+  const rawRules = Array.isArray(raw.regexRules) ? raw.regexRules : [];
+  rawRules.forEach((r, idx) => {
+    const norm = normalizeRegexRuleItem(r, idx, validCharIds, validGroupIds);
+    if (norm) state.regexRules.push(norm);
+  });
+
+  // Also lift any stray legacy snapshotRegex if present on a v2 archive
+  for (let i = 0; i < rawArchives.length; i++) {
+    const rawArch = rawArchives[i];
+    if (rawArch && Array.isArray(rawArch.snapshotRegex) && rawArch.snapshotRegex.length > 0) {
+      const targetArch = state.archives.find(a => a.id === rawArch.id);
+      if (targetArch) {
+        mergeCharacterRegexRules(state, targetArch.characterId, rawArch.snapshotRegex);
+      }
+    }
+  }
+
+  return state;
+}
+
+/* -------------------- IndexedDB & Native Bridge Persistence -------------------- */
+
+function openIdb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function loadVaultState() {
+  // 1. Prefer Android Native File Storage when running inside APK
+  if (window.AndroidBridge && typeof window.AndroidBridge.loadVaultJson === 'function') {
+    try {
+      const raw = window.AndroidBridge.loadVaultJson();
+      if (raw && raw.trim().startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        const normalized = normalizeVaultState(parsed);
+        if (!parsed.version || parsed.version < 2) {
+          await saveVaultState(normalized);
+        }
+        return normalized;
+      }
+    } catch (e) {
+      console.warn('[ST Vault] Native load fallback:', e);
+    }
+  }
+
+  // 2. Browser IndexedDB
+  try {
+    const db = await openIdb();
+    const saved = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(STATE_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (saved && typeof saved === 'object') {
+      const normalized = normalizeVaultState(saved);
+      if (!saved.version || saved.version < 2) {
+        await saveVaultState(normalized);
+      }
+      return normalized;
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB load fallback:', e);
+  }
+
+  const initial = createInitialState();
+  await saveVaultState(initial);
+  return initial;
+}
+
+export async function saveVaultState(state) {
+  const payload = {
+    ...state,
+    type: 'st_vault_full_backup',
+    version: 2,
+    updatedAt: Date.now(),
+  };
+
+  if (window.AndroidBridge && typeof window.AndroidBridge.saveVaultJson === 'function') {
+    try {
+      window.AndroidBridge.saveVaultJson(JSON.stringify(payload));
+    } catch (e) {
+      console.error('[ST Vault] Native save error:', e);
+    }
+  }
+
+  try {
+    const db = await openIdb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(payload, STATE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB save error:', e);
+  }
+}
+
+/* -------------------- File Export & System Share -------------------- */
+
+export async function downloadTextFile(filename, textContent, mimeType = 'application/json;charset=utf-8') {
+  if (window.AndroidBridge && typeof window.AndroidBridge.exportTextFile === 'function') {
+    const ok = window.AndroidBridge.exportTextFile(filename, textContent);
+    if (ok) return true;
+  }
+
+  try {
+    const resp = await fetch('/api/stash-export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, content: textContent, mimeType }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && data.url) {
+        const win = window.open(data.url, '_blank', 'noopener');
+        if (!win) {
+          const a = document.createElement('a');
+          a.href = data.url;
+          a.target = '_blank';
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => a.remove(), 400);
+        }
+        return true;
+      }
+    }
+  } catch (_) {
+    // Offline or static file server — fall through to Blob download
+  }
+
+  const blob = new Blob([textContent], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 500);
+  return true;
+}
+
+export async function shareBlobViaSystemSheet(filename, blob, mimeType = 'application/octet-stream') {
+  const file = new File([blob], filename, { type: mimeType });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    await navigator.share({
+      title: filename,
+      files: [file],
+    });
+    return { shared: true };
+  }
+  return { shared: false };
+}
+
+/* -------------------- Archive Package & File Parsers (v2 + v1 + JSONL + TXT) -------------------- */
+
+function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
+  const isUser = Boolean(msg.is_user);
+  const speaker = msg.name || (isUser ? fallbackUser : fallbackChar);
+
+  let baseText = typeof msg.mes === 'string' ? msg.mes : (typeof msg.content === 'string' ? msg.content : '');
+  if (msg.extra && typeof msg.extra.reasoning === 'string' && msg.extra.reasoning.trim()) {
+    if (!/<(?:thinking|cot|thought)>/i.test(baseText)) {
+      baseText = `<thinking>\n${msg.extra.reasoning.trim()}\n</thinking>\n${baseText}`;
+    }
+  }
+
+  const swipes = Array.isArray(msg.swipes) && msg.swipes.length > 0 ? [...msg.swipes] : [baseText];
+  const swipeId = typeof msg.swipe_id === 'number' && msg.swipe_id >= 0 && msg.swipe_id < swipes.length
+    ? msg.swipe_id
+    : 0;
+
+  if (baseText && swipes[swipeId] !== baseText) {
+    swipes[swipeId] = baseText;
+  }
+
+  return {
+    id: msg.id || ('m_' + Date.now() + '_' + index + '_' + Math.random().toString(36).slice(2, 6)),
+    name: speaker,
+    is_user: isUser,
+    send_date: msg.send_date || '',
+    swipe_id: swipeId,
+    swipes,
+    mes: swipes[swipeId] ?? baseText,
+  };
+}
+
+/**
+ * Parse incoming file or HTTP push payload into a normalized import bundle:
+ * { archive, targetCharacter: { name, avatar }, targetGroup: string|null, importedCharacterRegex: Array }
+ */
+export function parseArchiveFromContent(rawContent, filename = '未命名归档', options = {}) {
+  const defaultGroup = options.defaultGroup || options.defaultFolder || null;
+  const fallbackUser = options.fallbackUser || 'User';
+  const cleanTitle = filename.replace(/\.(stbox\.json|stbox|jsonl|json|txt|md)$/i, '') || '新归档记录';
+
+  const trimmed = (rawContent || '').trim();
+  if (!trimmed) {
+    throw new Error('文件内容为空');
+  }
+
+  // Case 1: Single JSON object (v2 / v1 st_vault_package or single archive)
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj.type === 'st_vault_full_backup' && Array.isArray(obj.archives)) {
+        throw new Error('检测到这是【整库全量备份文件】，请使用下方的「导入备份文件」按钮进行还原或合并。');
+      }
+
+      const rawMsgs = Array.isArray(obj.messages) ? obj.messages : (Array.isArray(obj.chat) ? obj.chat : null);
+      if (rawMsgs) {
+        const charName = (
+          obj.targetCharacter?.name ||
+          obj.charName ||
+          obj.character_name ||
+          cleanTitle
+        ).trim() || '未命名角色';
+        const charAvatar = obj.targetCharacter?.avatar || obj.charAvatar || '';
+        const userName = obj.userName || obj.user_name || fallbackUser;
+        const targetGroup = (
+          obj.targetGroup !== undefined ? obj.targetGroup : (obj.groupName || null)
+        );
+
+        // v2 prefers `characterRegex`; v1 fallback reads `snapshotRegex`
+        const rawCharRegex = Array.isArray(obj.characterRegex)
+          ? obj.characterRegex
+          : (Array.isArray(obj.snapshotRegex) ? obj.snapshotRegex : []);
+
+        return {
+          targetCharacter: { name: charName, avatar: charAvatar },
+          targetGroup: targetGroup && String(targetGroup).trim() ? String(targetGroup).trim() : null,
+          importedCharacterRegex: rawCharRegex,
+          archive: {
+            id: genId('arch'),
+            characterId: '',
+            groupId: '',
+            title: obj.title || `${charName} · 聊天归档`,
+            charName,
+            userName,
+            cssThemeId: obj.cssThemeId || '',
+            customCss: obj.customCss || '',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            messages: rawMsgs.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
+          },
+        };
+      }
+    } catch (err) {
+      if (err.message.includes('整库全量备份')) throw err;
+      // Fall through to .jsonl parser
+    }
+  }
+
+  // Case 2: SillyTavern .jsonl (each line is a JSON object)
+  const lines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length > 0 && lines[0].startsWith('{')) {
+    try {
+      const parsedLines = lines.map(l => JSON.parse(l));
+      let userName = fallbackUser;
+      let charName = cleanTitle;
+      let startIdx = 0;
+
+      const first = parsedLines[0];
+      if (first && first.mes === undefined && (first.user_name || first.character_name || first.chat_metadata)) {
+        userName = first.user_name || userName;
+        charName = first.character_name || charName;
+        startIdx = 1;
+      } else {
+        const firstAi = parsedLines.find(x => x && !x.is_user && x.name);
+        const firstUser = parsedLines.find(x => x && x.is_user && x.name);
+        if (firstAi) charName = firstAi.name;
+        if (firstUser) userName = firstUser.name;
+      }
+
+      const msgLines = parsedLines.slice(startIdx).filter(x => x && (x.mes !== undefined || x.swipes));
+      return {
+        targetCharacter: { name: charName, avatar: '' },
+        targetGroup: defaultGroup && defaultGroup !== DEFAULT_GROUP_NAME ? defaultGroup : null,
+        importedCharacterRegex: [],
+        archive: {
+          id: genId('arch'),
+          characterId: '',
+          groupId: '',
+          title: `${charName} · ${cleanTitle}`,
+          charName,
+          userName,
+          cssThemeId: '',
+          customCss: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          messages: msgLines.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
+        },
+      };
+    } catch (_) {
+      // Not valid JSONL, treat as plain text below
+    }
+  }
+
+  // Case 3: Plain text / Markdown
+  return {
+    targetCharacter: { name: '文本记录', avatar: '' },
+    targetGroup: defaultGroup && defaultGroup !== DEFAULT_GROUP_NAME ? defaultGroup : null,
+    importedCharacterRegex: [],
+    archive: {
+      id: genId('arch'),
+      characterId: '',
+      groupId: '',
+      title: cleanTitle,
+      charName: '文本记录',
+      userName: fallbackUser,
+      cssThemeId: '',
+      customCss: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: [
+        {
+          id: 'm_' + Date.now() + '_0',
+          name: cleanTitle,
+          is_user: false,
+          send_date: new Date().toLocaleString('zh-CN'),
+          swipe_id: 0,
+          swipes: [rawContent],
+          mes: rawContent,
+        },
+      ],
+    },
+  };
+}
+
+/* -------------------- Full & Config-Only Backup Merge / Replace -------------------- */
+
+export function mergeVaultStates(current, incomingRaw) {
+  const isConfigOnly = incomingRaw && incomingRaw.type === 'st_vault_config_backup';
+  const merged = structuredClone(normalizeVaultState(current));
+
+  if (incomingRaw && incomingRaw.settings) {
+    merged.settings = { ...merged.settings, ...incomingRaw.settings };
+  }
+
+  // Normalize incoming (automatically migrates v1 backups to v2!)
+  const incoming = isConfigOnly
+    ? normalizeVaultState({ ...incomingRaw, version: incomingRaw.version || 2, characters: merged.characters, archives: [] })
+    : normalizeVaultState(incomingRaw);
+
+  // 1. Merge Characters & Groups (map incoming charId/groupId -> target charId/groupId)
+  const charIdRemap = new Map();
+  const groupIdRemap = new Map();
+
+  for (const incChar of incoming.characters) {
+    let targetChar = merged.characters.find(c => c.id === incChar.id || normKey(c.name) === normKey(incChar.name));
+    if (!targetChar) {
+      targetChar = structuredClone(incChar);
+      merged.characters.push(targetChar);
+      charIdRemap.set(incChar.id, targetChar.id);
+      for (const g of incChar.groups) groupIdRemap.set(g.id, g.id);
+    } else {
+      charIdRemap.set(incChar.id, targetChar.id);
+      if (incChar.avatar && !targetChar.avatar) targetChar.avatar = incChar.avatar;
+      for (const g of incChar.groups) {
+        if (g.isDefault) {
+          groupIdRemap.set(g.id, targetChar.defaultGroupId);
+        } else {
+          const mappedGid = ensureCharacterGroup(targetChar, g.name);
+          groupIdRemap.set(g.id, mappedGid);
+        }
+      }
+    }
+  }
+
+  // 2. Merge Regex Groups
+  const regexGroupRemap = new Map();
+  for (const incRg of incoming.regexGroups) {
+    const mappedCharId = incRg.bindType === 'character' ? (charIdRemap.get(incRg.characterId) || incRg.characterId) : null;
+    const existing = merged.regexGroups.find(
+      g => g.id === incRg.id || (g.bindType === incRg.bindType && g.characterId === mappedCharId && normKey(g.name) === normKey(incRg.name))
+    );
+    if (existing) {
+      regexGroupRemap.set(incRg.id, existing.id);
+    } else {
+      const cloned = { ...incRg, characterId: mappedCharId };
+      merged.regexGroups.push(cloned);
+      regexGroupRemap.set(incRg.id, cloned.id);
+    }
+  }
+
+  // 3. Merge Regex Rules (Global + Character Scoped)
+  const ruleMap = new Map(merged.regexRules.map(r => [r.id, r]));
+  for (const incRule of incoming.regexRules) {
+    const mappedCharId = incRule.bindType === 'character' ? (charIdRemap.get(incRule.characterId) || incRule.characterId) : null;
+    const mappedGroupId = incRule.groupId ? (regexGroupRemap.get(incRule.groupId) || null) : null;
+    ruleMap.set(incRule.id, {
+      ...incRule,
+      characterId: mappedCharId,
+      groupId: mappedGroupId,
+    });
+  }
+  merged.regexRules = Array.from(ruleMap.values());
+
+  // 4. Merge CSS Themes
+  const themeMap = new Map(merged.cssThemes.map(t => [t.id, t]));
+  for (const t of incoming.cssThemes) {
+    themeMap.set(t.id, t);
+  }
+  merged.cssThemes = Array.from(themeMap.values());
+
+  // 5. Merge Archives (unless config-only backup)
+  if (!isConfigOnly) {
+    const archMap = new Map(merged.archives.map(a => [a.id, a]));
+    for (const a of incoming.archives) {
+      const remapped = {
+        ...a,
+        characterId: charIdRemap.get(a.characterId) || a.characterId,
+        groupId: groupIdRemap.get(a.groupId) || a.groupId,
+      };
+      if (archMap.has(remapped.id)) {
+        const existing = archMap.get(remapped.id);
+        if ((remapped.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          archMap.set(remapped.id, remapped);
+        }
+      } else {
+        archMap.set(remapped.id, remapped);
+      }
+    }
+    merged.archives = Array.from(archMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  return normalizeVaultState(merged);
+}
+
+export function replaceVaultStates(current, incomingRaw) {
+  if (incomingRaw && incomingRaw.type === 'st_vault_config_backup') {
+    const base = normalizeVaultState(current);
+    const nextSettings = { ...base.settings, ...(incomingRaw.settings || {}) };
+    const nextCss = Array.isArray(incomingRaw.cssThemes) && incomingRaw.cssThemes.length > 0
+      ? incomingRaw.cssThemes
+      : base.cssThemes;
+    // Keep existing characters & archives; replace global regex & CSS & settings
+    const existingCharRules = base.regexRules.filter(r => r.bindType === 'character');
+    const incomingGlobalRules = Array.isArray(incomingRaw.regexRules)
+      ? incomingRaw.regexRules.filter(r => r.bindType !== 'character')
+      : base.regexRules.filter(r => r.bindType !== 'character');
+    const existingCharGroups = base.regexGroups.filter(g => g.bindType === 'character');
+    const incomingGlobalGroups = Array.isArray(incomingRaw.regexGroups)
+      ? incomingRaw.regexGroups.filter(g => g.bindType !== 'character')
+      : base.regexGroups.filter(g => g.bindType !== 'character');
+
+    return normalizeVaultState({
+      ...base,
+      settings: nextSettings,
+      cssThemes: nextCss,
+      regexGroups: [...incomingGlobalGroups, ...existingCharGroups],
+      regexRules: [...incomingGlobalRules, ...existingCharRules],
+    });
+  }
+  return normalizeVaultState(incomingRaw);
+}

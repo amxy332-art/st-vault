@@ -1,0 +1,388 @@
+/* ==========================================================================
+   ST Vault Exporter v2 — Extension Settings, Draggable Floating Ball,
+   Visual Floor-Picker Modal & Explicit Result Toast
+   ========================================================================== */
+
+.st-vault-ext-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 2px;
+}
+
+.st-vault-ext-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-vault-ext-row input[type="text"] {
+  flex: 1;
+  min-width: 110px;
+}
+
+.st-vault-btn-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.st-vault-status-line {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+/* Draggable Floating Ball */
+#stv-float-ball {
+  position: fixed;
+  right: 16px;
+  bottom: 92px;
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: rgba(29, 32, 38, 0.92);
+  border: 1.5px solid rgba(223, 140, 73, 0.72);
+  color: #f3c18c;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  z-index: 9998;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.18s ease;
+}
+
+#stv-float-ball:hover {
+  transform: scale(1.06);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+#stv-float-ball.dragging {
+  cursor: grabbing;
+  transform: scale(1.08);
+  opacity: 0.88;
+}
+
+#stv-float-ball.hidden {
+  display: none !important;
+}
+
+/* Visual Archive Modal */
+#stv-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.68);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  z-index: 10000;
+}
+
+#stv-modal-backdrop.open {
+  display: flex;
+}
+
+.stv-modal {
+  width: 100%;
+  max-width: 560px;
+  max-height: 88vh;
+  max-height: 88dvh;
+  background: #1a1d23;
+  color: #efeae2;
+  border: 1px solid rgba(235, 220, 200, 0.18);
+  border-radius: 14px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 13.5px;
+}
+
+.stv-modal-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(235, 220, 200, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stv-modal-header h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 650;
+  color: #f5efe6;
+}
+
+.stv-close-btn {
+  background: transparent;
+  border: none;
+  color: #b4b9c2;
+  font-size: 16px;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.stv-close-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.stv-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.stv-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.stv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stv-field label {
+  font-size: 12px;
+  color: #aeb4be;
+  font-weight: 600;
+}
+
+.stv-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #111318;
+  color: #f2ede6;
+  border: 1px solid rgba(235, 220, 200, 0.14);
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+.stv-input:focus {
+  outline: none;
+  border-color: #df8c49;
+}
+
+/* Floor Picker Section */
+.stv-section-box {
+  border: 1px solid rgba(235, 220, 200, 0.12);
+  border-radius: 10px;
+  background: #14171c;
+  overflow: hidden;
+}
+
+.stv-section-bar {
+  padding: 8px 11px;
+  background: #20242c;
+  border-bottom: 1px solid rgba(235, 220, 200, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.stv-quick-pills {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.stv-pill-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  border: 1px solid rgba(235, 220, 200, 0.16);
+  background: #282d37;
+  color: #e2ddd4;
+  cursor: pointer;
+}
+
+.stv-pill-btn:hover {
+  border-color: #df8c49;
+  color: #f3c18c;
+}
+
+.stv-floor-list {
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stv-floor-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #1b1f26;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.stv-floor-item:hover {
+  background: #222730;
+}
+
+.stv-floor-item.checked {
+  border-color: rgba(223, 140, 73, 0.45);
+  background: rgba(223, 140, 73, 0.09);
+}
+
+.stv-floor-item input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: #df8c49;
+  flex-shrink: 0;
+}
+
+.stv-floor-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.stv-floor-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.stv-floor-num {
+  font-family: monospace;
+  color: #df8c49;
+  font-size: 11.5px;
+}
+
+.stv-role-tag {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #aeb4be;
+  font-weight: 500;
+}
+
+.stv-floor-snippet {
+  font-size: 12px;
+  color: #b8bec8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Character Regex Preview List */
+.stv-regex-list {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.stv-regex-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.stv-regex-row input[type="checkbox"] {
+  accent-color: #df8c49;
+}
+
+.stv-modal-footer {
+  padding: 11px 16px;
+  border-top: 1px solid rgba(235, 220, 200, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stv-btn {
+  padding: 7px 13px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid rgba(235, 220, 200, 0.18);
+  background: #252a33;
+  color: #efeae2;
+  cursor: pointer;
+}
+
+.stv-btn:hover {
+  background: #2f3541;
+}
+
+.stv-btn-primary {
+  background: #df8c49;
+  color: #16181d;
+  border-color: #df8c49;
+  font-weight: 650;
+}
+
+.stv-btn-primary:hover {
+  background: #ea9a57;
+}
+
+/* Explicit Feedback Toast (Independent of ST toastr theme overrides) */
+#stv-toast-box {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10010;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  width: min(92vw, 420px);
+}
+
+.stv-toast-item {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #1f242d;
+  color: #f4efe6;
+  border: 1px solid rgba(235, 220, 200, 0.22);
+  border-left: 4px solid #df8c49;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.5);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.stv-toast-item.success { border-left-color: #46b57e; }
+.stv-toast-item.warning { border-left-color: #e8b044; }
+.stv-toast-item.error   { border-left-color: #e05a52; }
+
+@media (max-width: 560px) {
+  .stv-field-grid {
+    grid-template-columns: 1fr;
+  }
+}
