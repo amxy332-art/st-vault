@@ -13,9 +13,12 @@ import { SANDBOX_SAMPLE_TEXT } from './presets.js';
 import {
   DEFAULT_GROUP_NAME,
   DEFAULT_READER_STYLE,
+  normalizeAppearancePreset,
   loadVaultState,
   saveVaultState,
   saveReaderBgImage,
+  saveBgImageAsset,
+  loadBgImageAsset,
   listCustomFonts,
   saveCustomFont,
   loadCustomFontBuffer,
@@ -374,12 +377,181 @@ async function readAndOptimizeBgImage(file) {
   }
 }
 
+function getAppearancePresets() {
+  if (!state?.settings) return [];
+  if (!Array.isArray(state.settings.appearancePresets)) {
+    state.settings.appearancePresets = [];
+  }
+  return state.settings.appearancePresets;
+}
+
+function getBgModeFromStyle(style, hasImg = false) {
+  if (hasImg || style?.bgImageId) return 'image';
+  return style?.paperTexture === false ? 'solid' : 'paper';
+}
+
+function buildAppearancePresetSnapshot({ id, name, baseTheme, style, bgImageId = '', createdAt = Date.now() }) {
+  const rs = { ...DEFAULT_READER_STYLE, ...(style || {}) };
+  const resolvedBgId = String(bgImageId || rs.bgImageId || '').trim();
+  const bgMode = resolvedBgId ? 'image' : (rs.paperTexture === false ? 'solid' : 'paper');
+  return normalizeAppearancePreset({
+    id,
+    name,
+    baseTheme: baseTheme === 'dark' ? 'dark' : 'light',
+    bgMode,
+    bgColor: rs.bgColor || '',
+    bgImageId: resolvedBgId,
+    paperTexture: bgMode === 'paper',
+    bgBrightness: rs.bgBrightness,
+    bgBlur: rs.bgBlur,
+    fontFamily: rs.fontFamily || 'serif',
+    textColor: rs.textColor || '',
+    quoteColor: rs.quoteColor || '',
+    dialogueColorEnabled: Boolean(rs.dialogueColorEnabled),
+    dialogueColor: rs.dialogueColor || '',
+    fontSize: rs.fontSize,
+    lineHeight: rs.lineHeight,
+    paraSpacing: rs.paraSpacing,
+    pagePaddingX: rs.pagePaddingX,
+    fontWeight: rs.fontWeight,
+    createdAt,
+    updatedAt: Date.now(),
+  });
+}
+
+function openStackedPromptDialog({ title = '输入名称', message = '', defaultValue = '', placeholder = '', confirmLabel = '确定', cancelLabel = '取消', onConfirm }) {
+  const existing = document.getElementById('stacked-prompt-backdrop');
+  if (existing) existing.remove();
+
+  const backdrop = document.createElement('div');
+  backdrop.id = 'stacked-prompt-backdrop';
+  backdrop.className = 'stacked-confirm-backdrop';
+  backdrop.innerHTML = `
+    <div class="stacked-confirm-dialog" role="dialog" aria-modal="true">
+      <div class="stacked-confirm-header">${escapeHtml(title)}</div>
+      <div class="stacked-confirm-body">
+        ${message ? `<div style="font-size:12.5px; color:var(--text-secondary);">${escapeHtml(message)}</div>` : ''}
+        <input type="text" class="stacked-prompt-input" id="stacked-prompt-input" maxlength="48" value="${escapeHtml(defaultValue)}" placeholder="${escapeHtml(placeholder)}" />
+      </div>
+      <div class="stacked-confirm-footer">
+        <button type="button" class="btn" data-sp-act="cancel">${escapeHtml(cancelLabel)}</button>
+        <button type="button" class="btn btn-primary" data-sp-act="confirm">${escapeHtml(confirmLabel)}</button>
+      </div>
+    </div>
+  `;
+
+  const inputEl = backdrop.querySelector('#stacked-prompt-input');
+  const close = () => backdrop.remove();
+  const submit = async () => {
+    const val = String(inputEl.value || '').trim();
+    if (!val) {
+      inputEl.focus();
+      showToast('请输入名称');
+      return;
+    }
+    close();
+    if (typeof onConfirm === 'function') await onConfirm(val);
+  };
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  backdrop.querySelector('[data-sp-act="cancel"]').addEventListener('click', close);
+  backdrop.querySelector('[data-sp-act="confirm"]').addEventListener('click', submit);
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    } else if (e.key === 'Escape') {
+      close();
+    }
+  });
+  document.body.appendChild(backdrop);
+  setTimeout(() => {
+    inputEl.focus();
+    inputEl.select();
+  }, 20);
+}
+
+/**
+ * Safely resolve and apply a saved appearance preset by ID.
+ * If referenced bgImageId or custom font was deleted, smoothly falls back without throwing.
+ */
+async function applyAppearancePresetById(presetId, { overrideBaseTheme = null, showSuccessToast = true, persist = true } = {}) {
+  const presets = getAppearancePresets();
+  const preset = presets.find(p => p.id === presetId);
+  if (!preset) return null;
+
+  let resolvedBgImage = '';
+  let resolvedBgImageId = '';
+  if (preset.bgMode === 'image' && preset.bgImageId) {
+    try {
+      const loaded = await loadBgImageAsset(preset.bgImageId);
+      if (loaded) {
+        resolvedBgImage = loaded;
+        resolvedBgImageId = preset.bgImageId;
+      }
+    } catch (_) {
+      resolvedBgImage = '';
+      resolvedBgImageId = '';
+    }
+  }
+
+  let resolvedFontFamily = preset.fontFamily || 'serif';
+  if (resolvedFontFamily.startsWith('custom:')) {
+    const fontId = resolvedFontFamily.slice('custom:'.length);
+    try {
+      const loadedFace = await ensureCustomFontLoaded(fontId);
+      if (!loadedFace) resolvedFontFamily = 'serif';
+    } catch (_) {
+      resolvedFontFamily = 'serif';
+    }
+  }
+
+  const nextStyle = {
+    ...DEFAULT_READER_STYLE,
+    bgColor: preset.bgColor || '',
+    paperTexture: resolvedBgImage ? Boolean(preset.paperTexture) : (preset.bgMode !== 'solid'),
+    hasBgImage: Boolean(resolvedBgImage),
+    bgImageId: resolvedBgImageId,
+    bgBrightness: preset.bgBrightness,
+    bgBlur: preset.bgBlur,
+    fontFamily: resolvedFontFamily,
+    textColor: preset.textColor || '',
+    quoteColor: preset.quoteColor || '',
+    dialogueColorEnabled: Boolean(preset.dialogueColorEnabled),
+    dialogueColor: preset.dialogueColor || '',
+    fontSize: preset.fontSize,
+    lineHeight: preset.lineHeight,
+    paraSpacing: preset.paraSpacing,
+    pagePaddingX: preset.pagePaddingX,
+    fontWeight: preset.fontWeight,
+  };
+
+  const targetTheme = overrideBaseTheme || preset.baseTheme || state.settings.theme;
+  state.settings.activeAppearancePresetId = preset.id;
+  await saveReaderBgImage(state, resolvedBgImage);
+  applyAppTheme(targetTheme, { skipPresetAutoSwitch: true });
+  applyReaderAppearance(nextStyle, resolvedBgImage);
+  if (persist) {
+    await saveVaultState(state);
+  }
+  if (showSuccessToast) {
+    showToast(`已切换搭配「${preset.name}」`);
+  }
+  return { preset, nextStyle, resolvedBgImage, targetTheme };
+}
+
 function openReaderAppearanceModal() {
   const initial = { ...getReaderStyle() };
   const initialBgImage = state?.readerBgImage || '';
+  const initialBgImageId = initial.bgImageId || '';
   const initialHideAvatars = Boolean(state?.settings?.hideCharacterAvatars);
+  const initialTheme = state?.settings?.theme || 'light';
   const draft = { ...initial };
   let draftBgImage = initialBgImage;
+  let draftBgImageId = initialBgImageId;
+  let draftBgDirty = false;
   let draftHideAvatars = initialHideAvatars;
 
   const isLight = state?.settings?.theme === 'light';
@@ -390,6 +562,17 @@ function openReaderAppearanceModal() {
   openModal({
     title: '阅读外观可视化自定义',
     bodyHtml: `
+      <div class="appearance-presets-box" style="margin-bottom:12px;">
+        <div class="appearance-presets-header">
+          <span class="appearance-presets-title">我的美化搭配方案</span>
+          <div class="appearance-presets-actions">
+            <button type="button" class="btn btn-sm" id="ap-btn-update-preset" ${state?.settings?.activeAppearancePresetId ? '' : 'disabled'}>更新当前搭配</button>
+            <button type="button" class="btn btn-sm btn-primary" id="ap-btn-save-preset">存为新搭配</button>
+          </div>
+        </div>
+        <div class="appearance-preset-cards" id="ap-preset-cards"></div>
+      </div>
+
       <p style="margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);">
         支持本地上传自定义背景图（持久化存入本地数据库，离线/重启不丢失）或调节纯色纸纹；背景亮度与模糊度仅作用于底层背景图层，前景正文始终保持清晰锐利。
       </p>
@@ -570,6 +753,7 @@ function openReaderAppearanceModal() {
         label: '恢复默认纸质风',
         onClick: async () => {
           state.settings.hideCharacterAvatars = false;
+          state.settings.activeAppearancePresetId = '';
           await saveReaderBgImage(state, '');
           applyReaderAppearance({ ...DEFAULT_READER_STYLE }, '');
           await saveVaultState(state);
@@ -582,6 +766,7 @@ function openReaderAppearanceModal() {
         label: '取消',
         onClick: () => {
           state.settings.hideCharacterAvatars = initialHideAvatars;
+          applyAppTheme(initialTheme, { skipPresetAutoSwitch: true });
           applyReaderAppearance(initial, initialBgImage);
           renderArchiveList();
           closeModal();
@@ -592,6 +777,8 @@ function openReaderAppearanceModal() {
         className: 'btn-primary',
         onClick: async () => {
           state.settings.hideCharacterAvatars = Boolean(draftHideAvatars);
+          const committedBgId = await ensureDraftBgAssetId();
+          draft.bgImageId = committedBgId;
           await saveReaderBgImage(state, draftBgImage);
           applyReaderAppearance(draft, draftBgImage);
           await saveVaultState(state);
@@ -602,6 +789,25 @@ function openReaderAppearanceModal() {
       },
     ],
   });
+
+  const ensureDraftBgAssetId = async () => {
+    if (!draftBgImage) {
+      draftBgImageId = '';
+      draftBgDirty = false;
+      draft.bgImageId = '';
+      return '';
+    }
+    if (draftBgDirty || !draftBgImageId) {
+      const savedId = await saveBgImageAsset(draftBgImage);
+      if (savedId) {
+        draftBgImageId = savedId;
+        draft.bgImageId = savedId;
+        draftBgDirty = false;
+      }
+      return savedId;
+    }
+    return draftBgImageId;
+  };
 
   const syncBgThumbUi = () => {
     const thumb = $('ap-bg-thumb');
@@ -624,14 +830,231 @@ function openReaderAppearanceModal() {
     }
   };
 
+  const syncModalInputsFromDraft = () => {
+    const curLight = state?.settings?.theme === 'light';
+    const curDefBg = curLight ? '#f6f3ec' : '#1c222d';
+    const curDefText = curLight ? '#26231f' : '#d6dce4';
+    const curDefQuote = curLight ? '#9c3d38' : '#c97d76';
+
+    $('ap-bg-brightness').value = String(draft.bgBrightness);
+    $('ap-bg-bright-val').textContent = `${draft.bgBrightness}%`;
+    $('ap-bg-blur').value = String(draft.bgBlur);
+    $('ap-bg-blur-val').textContent = `${draft.bgBlur}px`;
+
+    $('ap-bg-color').value = draft.bgColor || curDefBg;
+    $('ap-bg-hex').value = (draft.bgColor || curDefBg).toUpperCase();
+    $('ap-bg-hex').classList.remove('invalid');
+    $('ap-bg-val').textContent = draft.bgColor ? '自定义' : '跟随主题';
+    $('ap-paper-tex').checked = Boolean(draft.paperTexture);
+
+    $('ap-text-color').value = draft.textColor || curDefText;
+    $('ap-text-hex').value = (draft.textColor || curDefText).toUpperCase();
+    $('ap-text-hex').classList.remove('invalid');
+    $('ap-text-val').textContent = draft.textColor ? '自定义' : '跟随主题';
+
+    $('ap-dialogue-enabled').checked = Boolean(draft.dialogueColorEnabled);
+    $('ap-dialogue-color').value = draft.dialogueColor || draft.quoteColor || curDefQuote;
+    $('ap-dialogue-hex').value = (draft.dialogueColor || draft.quoteColor || curDefQuote).toUpperCase();
+    $('ap-dialogue-hex').classList.remove('invalid');
+    $('ap-dialogue-val').textContent = draft.dialogueColorEnabled ? '已启用' : '已关闭';
+
+    $('ap-font-size').value = String(draft.fontSize);
+    $('ap-size-val').textContent = `${draft.fontSize}px`;
+    $('ap-line-height').value = String(draft.lineHeight);
+    $('ap-lh-val').textContent = Number(draft.lineHeight).toFixed(2);
+    $('ap-para-spacing').value = String(draft.paraSpacing);
+    $('ap-para-val').textContent = `${Number(draft.paraSpacing).toFixed(2)}em`;
+    $('ap-page-pad').value = String(draft.pagePaddingX);
+    $('ap-pad-val').textContent = `${draft.pagePaddingX}px`;
+    $('ap-font-weight').value = String(Number(draft.fontWeight) || 400);
+    $('ap-weight-val').textContent = formatFontWeightLabel(draft.fontWeight);
+  };
+
+  const renderPresetCards = () => {
+    const container = $('ap-preset-cards');
+    const updateBtn = $('ap-btn-update-preset');
+    if (!container) return;
+
+    const presets = getAppearancePresets();
+    const activeId = state?.settings?.activeAppearancePresetId || '';
+    const dayDefId = state?.settings?.defaultLightPresetId || '';
+    const nightDefId = state?.settings?.defaultDarkPresetId || '';
+
+    if (updateBtn) {
+      updateBtn.disabled = !activeId || !presets.some(p => p.id === activeId);
+    }
+
+    if (presets.length === 0) {
+      container.innerHTML = `<div class="appearance-preset-empty">暂无保存的搭配方案，调好喜欢的外观后点击「存为新搭配」即可一键切换与绑定日夜默认</div>`;
+      return;
+    }
+
+    container.innerHTML = presets.map(p => {
+      const isAct = p.id === activeId;
+      const isDayDef = p.id === dayDefId;
+      const isNightDef = p.id === nightDefId;
+      const swatchBg = p.bgColor || (p.baseTheme === 'dark' ? '#1c222d' : '#f4efe4');
+      const swatchText = p.textColor || (p.baseTheme === 'dark' ? '#d6dce4' : '#2b2620');
+      const modeLabel = p.bgMode === 'image' ? '图片' : (p.bgMode === 'paper' ? '纸纹' : '纯色');
+      const themeLabel = p.baseTheme === 'dark' ? '夜间' : '日间';
+      return `
+        <div class="appearance-preset-card ${isAct ? 'active' : ''}" data-preset-id="${escapeHtml(p.id)}">
+          <div class="ap-card-top">
+            <div class="ap-card-swatch" style="background-color:${escapeHtml(swatchBg)}; color:${escapeHtml(swatchText)};">Aa</div>
+            <div class="ap-card-info">
+              <div class="ap-card-name-row">
+                <span class="ap-card-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+                ${isAct ? '<span class="ap-card-badge current">当前</span>' : ''}
+                ${isDayDef ? '<span class="ap-card-badge day">日间默认</span>' : ''}
+                ${isNightDef ? '<span class="ap-card-badge night">夜间默认</span>' : ''}
+              </div>
+              <div class="ap-card-meta">${themeLabel} · ${modeLabel} · ${p.fontSize}px · ${p.fontWeight || 400}${p.dialogueColorEnabled ? ' · 对话色' : ''}</div>
+            </div>
+          </div>
+          <div class="ap-card-btns">
+            <button type="button" class="btn btn-sm ${isDayDef ? 'bound-day' : ''}" data-preset-act="set-day">${isDayDef ? '取消日默认' : '设为日间默认'}</button>
+            <button type="button" class="btn btn-sm ${isNightDef ? 'bound-night' : ''}" data-preset-act="set-night">${isNightDef ? '取消夜默认' : '设为夜间默认'}</button>
+            <button type="button" class="btn btn-sm" data-preset-act="rename">重命名</button>
+            <button type="button" class="btn btn-sm btn-danger" data-preset-act="delete">删除</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    container.querySelectorAll('.appearance-preset-card').forEach(cardEl => {
+      const pid = cardEl.dataset.presetId;
+      cardEl.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-preset-act]')) return;
+        const result = await applyAppearancePresetById(pid, { showSuccessToast: true, persist: true });
+        if (!result) return;
+        Object.assign(draft, result.nextStyle);
+        draftBgImage = result.resolvedBgImage;
+        draftBgImageId = result.nextStyle.bgImageId || '';
+        draftBgDirty = false;
+        syncBgThumbUi();
+        syncModalInputsFromDraft();
+        if (typeof renderFontManagerList === 'function') renderFontManagerList();
+        renderPresetCards();
+      });
+
+      cardEl.querySelectorAll('[data-preset-act]').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const act = btn.dataset.presetAct;
+          const list = getAppearancePresets();
+          const target = list.find(p => p.id === pid);
+          if (!target) return;
+
+          if (act === 'set-day') {
+            state.settings.defaultLightPresetId = state.settings.defaultLightPresetId === pid ? '' : pid;
+            saveVaultState(state);
+            renderPresetCards();
+            showToast(state.settings.defaultLightPresetId === pid ? `已将「${target.name}」设为日间默认搭配` : '已取消日间默认搭配绑定');
+          } else if (act === 'set-night') {
+            state.settings.defaultDarkPresetId = state.settings.defaultDarkPresetId === pid ? '' : pid;
+            saveVaultState(state);
+            renderPresetCards();
+            showToast(state.settings.defaultDarkPresetId === pid ? `已将「${target.name}」设为夜间默认搭配` : '已取消夜间默认搭配绑定');
+          } else if (act === 'rename') {
+            openStackedPromptDialog({
+              title: '重命名搭配方案',
+              defaultValue: target.name,
+              placeholder: '输入新的搭配名称',
+              confirmLabel: '保存名称',
+              onConfirm: async (newName) => {
+                target.name = newName;
+                target.updatedAt = Date.now();
+                await saveVaultState(state);
+                renderPresetCards();
+                showToast(`已重命名为「${newName}」`);
+              },
+            });
+          } else if (act === 'delete') {
+            openStackedConfirmDialog({
+              title: '确认删除搭配方案？',
+              message: `确定要删除美化搭配「${target.name}」吗？仅删除参数方案本身，不会误删原始背景图或导入字体文件。`,
+              confirmLabel: '确认删除',
+              onConfirm: async () => {
+                state.settings.appearancePresets = list.filter(p => p.id !== pid);
+                if (state.settings.activeAppearancePresetId === pid) state.settings.activeAppearancePresetId = '';
+                if (state.settings.defaultLightPresetId === pid) state.settings.defaultLightPresetId = '';
+                if (state.settings.defaultDarkPresetId === pid) state.settings.defaultDarkPresetId = '';
+                await saveVaultState(state);
+                renderPresetCards();
+                showToast(`已删除搭配「${target.name}」`);
+              },
+            });
+          }
+        });
+      });
+    });
+  };
+
+  $('ap-btn-save-preset').addEventListener('click', () => {
+    const defaultName = state?.settings?.theme === 'dark' ? '夜间搭配' : '日间搭配';
+    openStackedPromptDialog({
+      title: '存为新搭配',
+      message: '将保存当前完整的日/夜间基调、背景、亮度/模糊度、字体、色号及排版参数（仅存资源引用 ID，不重复占空间）。',
+      defaultValue: `${defaultName} ${getAppearancePresets().length + 1}`,
+      placeholder: '例如：暖纸书卷 / 深夜雾蓝',
+      confirmLabel: '保存搭配',
+      onConfirm: async (name) => {
+        const bgId = await ensureDraftBgAssetId();
+        const preset = buildAppearancePresetSnapshot({
+          name,
+          baseTheme: state?.settings?.theme || 'light',
+          style: draft,
+          bgImageId: bgId,
+        });
+        const list = getAppearancePresets();
+        list.push(preset);
+        state.settings.activeAppearancePresetId = preset.id;
+        await saveReaderBgImage(state, draftBgImage);
+        applyReaderAppearance(draft, draftBgImage);
+        await saveVaultState(state);
+        renderPresetCards();
+        showToast(`已保存新搭配「${preset.name}」`);
+      },
+    });
+  });
+
+  $('ap-btn-update-preset').addEventListener('click', async () => {
+    const activeId = state?.settings?.activeAppearancePresetId || '';
+    const list = getAppearancePresets();
+    const idx = list.findIndex(p => p.id === activeId);
+    if (idx === -1) {
+      showToast('请先选择或新建一个搭配方案');
+      return;
+    }
+    const existing = list[idx];
+    const bgId = await ensureDraftBgAssetId();
+    list[idx] = buildAppearancePresetSnapshot({
+      id: existing.id,
+      name: existing.name,
+      baseTheme: state?.settings?.theme || existing.baseTheme || 'light',
+      style: draft,
+      bgImageId: bgId,
+      createdAt: existing.createdAt,
+    });
+    await saveReaderBgImage(state, draftBgImage);
+    applyReaderAppearance(draft, draftBgImage);
+    await saveVaultState(state);
+    renderPresetCards();
+    showToast(`已更新搭配「${existing.name}」`);
+  });
+
   const syncLive = () => applyReaderAppearance(draft, draftBgImage);
   syncBgThumbUi();
   syncLive();
+  renderPresetCards();
 
   $('modal-body').querySelectorAll('[data-bg-preset]').forEach(btn => {
     btn.addEventListener('click', () => {
       const preset = btn.dataset.bgPreset;
       draftBgImage = '';
+      draftBgImageId = '';
+      draftBgDirty = false;
+      draft.bgImageId = '';
       draft.hasBgImage = false;
       draft.bgBrightness = 100;
       draft.bgBlur = 0;
@@ -692,10 +1115,13 @@ function openReaderAppearanceModal() {
     if (!file) return;
     try {
       draftBgImage = await readAndOptimizeBgImage(file);
+      draftBgImageId = '';
+      draftBgDirty = true;
+      draft.bgImageId = '';
       draft.hasBgImage = true;
       syncBgThumbUi();
       syncLive();
-      showToast('已载入背景图预览，点击「保存外观设置」即可永久保存');
+      showToast('已载入背景图预览，点击「保存外观设置」或「存为新搭配」即可永久保存');
     } catch (err) {
       showToast(err.message || '图片加载失败');
     }
@@ -703,6 +1129,9 @@ function openReaderAppearanceModal() {
 
   $('ap-btn-clear-bg').addEventListener('click', () => {
     draftBgImage = '';
+    draftBgImageId = '';
+    draftBgDirty = false;
+    draft.bgImageId = '';
     draft.hasBgImage = false;
     syncBgThumbUi();
     syncLive();
@@ -3321,6 +3750,7 @@ function renderCssStudio() {
 function buildFullBackupObject() {
   return {
     ...state,
+    readerBgImage: '', // Keep backups lightweight; presets only carry reference IDs
     type: 'st_vault_full_backup',
     version: 2,
     exportedAt: new Date().toISOString(),
@@ -3600,7 +4030,15 @@ async function initApp() {
   $('btn-goto-backup').addEventListener('click', () => switchMainView('view-sync'));
 
   $('btn-theme-toggle').addEventListener('click', async () => {
-    applyAppTheme(state.settings.theme === 'dark' ? 'light' : 'dark');
+    const targetTheme = state.settings.theme === 'dark' ? 'light' : 'dark';
+    const boundId = targetTheme === 'light'
+      ? (state.settings.defaultLightPresetId || '')
+      : (state.settings.defaultDarkPresetId || '');
+    if (boundId && getAppearancePresets().some(p => p.id === boundId)) {
+      await applyAppearancePresetById(boundId, { overrideBaseTheme: targetTheme, showSuccessToast: true, persist: true });
+      return;
+    }
+    applyAppTheme(targetTheme);
     await saveVaultState(state);
   });
 
