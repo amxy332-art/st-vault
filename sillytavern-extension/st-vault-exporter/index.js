@@ -439,6 +439,65 @@
     return out;
   }
 
+  function isPlainNonEmptyObject(val) {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0;
+  }
+
+  function cloneJsonSafe(val) {
+    if (!isPlainNonEmptyObject(val)) return null;
+    try {
+      const cloned = JSON.parse(JSON.stringify(val));
+      return isPlainNonEmptyObject(cloned) ? cloned : null;
+    } catch (_) {
+      try {
+        const shallow = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (typeof v !== 'function' && v !== undefined) {
+            shallow[k] = v;
+          }
+        }
+        return Object.keys(shallow).length > 0 ? shallow : null;
+      } catch (__) {
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Extract MVU / TavernHelper per-message variable snapshot.
+   * - Array (swipe-indexed): prefers msg.variables[swipeId], falling back to the last non-empty entry.
+   * - Plain object: deep-clones directly.
+   * - Absent or empty: returns undefined so plain-text archives stay clean.
+   */
+  function extractMessageVariablesSnapshot(msg, swipeId) {
+    const rawVars = msg?.variables;
+    if (!rawVars || typeof rawVars !== 'object') return undefined;
+
+    if (Array.isArray(rawVars)) {
+      const resolvedSwipeId = typeof swipeId === 'number' && Number.isInteger(swipeId) && swipeId >= 0
+        ? swipeId
+        : (typeof msg?.swipe_id === 'number' && Number.isInteger(msg.swipe_id) && msg.swipe_id >= 0 ? msg.swipe_id : 0);
+
+      const primary = cloneJsonSafe(rawVars[resolvedSwipeId]);
+      if (primary) return primary;
+
+      for (let i = rawVars.length - 1; i >= 0; i--) {
+        const fallback = cloneJsonSafe(rawVars[i]);
+        if (fallback) return fallback;
+      }
+      return undefined;
+    }
+
+    return cloneJsonSafe(rawVars) || undefined;
+  }
+
+  /**
+   * Extract chat-level MVU / TavernHelper variable snapshot from context.chatMetadata.variables.
+   */
+  function extractChatVariablesSnapshot(ctx) {
+    return cloneJsonSafe(ctx?.chatMetadata?.variables) || undefined;
+  }
+
   /**
    * Build v2 `st_vault_package` JSON strictly conforming to PLAN.md protocol.
    */
@@ -480,22 +539,31 @@
 
     const messages = sortedZeroBased.map(idx => {
       const m = ctx.chat[idx];
-      return {
+      const swipeId = typeof m.swipe_id === 'number' && Number.isInteger(m.swipe_id) && m.swipe_id >= 0
+        ? m.swipe_id
+        : 0;
+      const msgVariables = extractMessageVariablesSnapshot(m, swipeId);
+      const exportedMsg = {
         floorIndex: idx + 1,
         name: m.name || (m.is_user ? userName : charName),
         is_user: Boolean(m.is_user),
         send_date: m.send_date || '',
-        swipe_id: typeof m.swipe_id === 'number' ? m.swipe_id : 0,
+        swipe_id: swipeId,
         swipes: Array.isArray(m.swipes) && m.swipes.length > 0 ? m.swipes : [m.mes || ''],
         mes: m.mes || '',
         extra: m.extra && m.extra.reasoning ? { reasoning: m.extra.reasoning } : undefined,
       };
+      if (msgVariables) {
+        exportedMsg.variables = msgVariables;
+      }
+      return exportedMsg;
     });
 
     const mergedRegex = finalizeRegexListForExport(
       [...(selectedRegexList || []), ...(selectedPresetRegexList || [])],
       charName
     );
+    const chatVariables = extractChatVariablesSnapshot(ctx);
 
     const payload = {
       type: 'st_vault_package',
@@ -513,6 +581,10 @@
       characterRegex: mergedRegex,
       activePresetName: activePresetName || undefined,
     };
+
+    if (chatVariables) {
+      payload.chat_variables = chatVariables;
+    }
 
     return { payload, sortedZeroBased };
   }
