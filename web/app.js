@@ -2299,6 +2299,11 @@ function renderReader() {
         userName: macroCtx.userName,
         charName: macroCtx.charName,
         floorIdx: idx,
+        totalFloors: msgs.length,
+        floorVariables: floor.variables || null,
+        chatVariables: archive.chat_variables || null,
+        floorMessage: rawFloorText,
+        floorIsUser: Boolean(floor.is_user),
       },
     });
     if (Array.isArray(marks) && marks.length > 0) {
@@ -3191,6 +3196,9 @@ function openArchiveSettingsModal(archive) {
       characterRegex: getCharacterLocalRules(archive.characterId),
       messages: archive.messages,
     };
+    if (archive.chat_variables && typeof archive.chat_variables === 'object' && Object.keys(archive.chat_variables).length > 0) {
+      pkg.chat_variables = archive.chat_variables;
+    }
     downloadTextFile(`${safeName}.stbox.json`, JSON.stringify(pkg, null, 2));
     showToast('已导出单篇 v2 归档文件');
   });

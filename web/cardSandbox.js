@@ -68,7 +68,7 @@ export function findFencedCodeRanges(text) {
     const rawLine = lineEnd === -1 ? text.slice(pos) : text.slice(pos, lineEnd);
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
 
-    const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+    const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/);
     if (openMatch) {
       const fence = openMatch[1];
       const fenceChar = fence[0];
@@ -89,7 +89,7 @@ export function findFencedCodeRanges(text) {
       const blockStart = pos;
       let scan = nextPos;
       let foundEnd = -1;
-      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`);
 
       while (scan < len) {
         const sLineEnd = text.indexOf('\n', scan);
@@ -358,8 +358,11 @@ function extractTrackAFromSegment(segment, cards) {
     const gap = segment.slice(prev.end, curr.start);
     const onlyWhitespace = /^[\s\r\n]*$/.test(gap);
 
-    // End cluster right after </html>, or right after </body> unless followed by stray </html>
-    const prevClosedDoc = prev.type === 'html' || (prev.type === 'body' && curr.type !== 'html');
+    // End cluster right after </html> or </body>, except when immediately followed by companion <script>/<style>
+    const isCompanionTail = curr.type === 'script' || curr.type === 'style';
+    const prevClosedDoc =
+      (prev.type === 'html' && !isCompanionTail) ||
+      (prev.type === 'body' && curr.type !== 'html' && !isCompanionTail);
 
     if (onlyWhitespace && !prevClosedDoc) {
       current.push(curr);
@@ -618,11 +621,51 @@ export function replaceVhInContent(html) {
    to overwrite seamlessly.
    ========================================================================== */
 
-export function buildOfflineShimScript({ cardId = '', userName = 'User', charName = 'Character', floorIdx = 0 } = {}) {
-  const safeId = JSON.stringify(String(cardId || ''));
-  const safeUser = JSON.stringify(String(userName || 'User'));
-  const safeChar = JSON.stringify(String(charName || 'Character'));
-  const safeFloorIdx = Number.isFinite(Number(floorIdx)) ? Number(floorIdx) : 0;
+function isPlainObj(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+/**
+ * Safely serialize any JSON-compatible value for inline <script> injection,
+ * preventing </script>, <!--, or Unicode line separators from breaking script parsing.
+ */
+export function safeJsonForInlineScript(val) {
+  let json;
+  try {
+    json = JSON.stringify(val === undefined ? null : val);
+  } catch (_) {
+    json = 'null';
+  }
+  if (typeof json !== 'string') json = 'null';
+  return json
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export function buildOfflineShimScript({
+  cardId = '',
+  userName = 'User',
+  charName = 'Character',
+  floorIdx = 0,
+  totalFloors = 1,
+  floorVariables = null,
+  chatVariables = null,
+  floorMessage = '',
+  floorIsUser = false,
+} = {}) {
+  const safeId = safeJsonForInlineScript(String(cardId || ''));
+  const safeUser = safeJsonForInlineScript(String(userName || 'User'));
+  const safeChar = safeJsonForInlineScript(String(charName || 'Character'));
+  const safeFloorIdx = Number.isFinite(Number(floorIdx)) && Number(floorIdx) >= 0 ? Math.floor(Number(floorIdx)) : 0;
+  const parsedTotal = Number.isFinite(Number(totalFloors)) && Number(totalFloors) > 0 ? Math.floor(Number(totalFloors)) : 1;
+  const safeTotalFloors = Math.max(parsedTotal, safeFloorIdx + 1);
+  const safeFloorVars = safeJsonForInlineScript(isPlainObj(floorVariables) ? floorVariables : {});
+  const safeChatVars = safeJsonForInlineScript(isPlainObj(chatVariables) ? chatVariables : {});
+  const safeFloorMessage = safeJsonForInlineScript(typeof floorMessage === 'string' ? floorMessage : '');
+  const safeFloorIsUser = Boolean(floorIsUser);
 
   return `<script data-st-vault="offline-shim">
 (function(){
@@ -630,6 +673,11 @@ export function buildOfflineShimScript({ cardId = '', userName = 'User', charNam
   var USER_NAME = ${safeUser};
   var CHAR_NAME = ${safeChar};
   var FLOOR_IDX = ${safeFloorIdx};
+  var TOTAL_FLOORS = ${safeTotalFloors};
+  var INITIAL_FLOOR_VARS = ${safeFloorVars};
+  var INITIAL_CHAT_VARS = ${safeChatVars};
+  var FLOOR_MESSAGE = ${safeFloorMessage};
+  var FLOOR_IS_USER = ${safeFloorIsUser};
   var OFFLINE_MSG = '离线归档模式仅支持卡片本地交互';
   var lastToastAt = 0;
 
@@ -1257,8 +1305,21 @@ export function buildOfflineShimScript({ cardId = '', userName = 'User', charNam
     };
   }
 
-  /* ---- 3. Offline TavernHelper / SillyTavern / toastr API Shims ---- */
-  var localVars = Object.create(null);
+  /* ---- 3. Offline TavernHelper / SillyTavern / toastr API Shims (MVU Ready) ---- */
+  function safeDeepClone(val) {
+    if (!val || typeof val !== 'object') return {};
+    try {
+      return JSON.parse(JSON.stringify(val));
+    } catch (_) {
+      return Object.assign({}, val);
+    }
+  }
+  function hasOwnKeys(obj) {
+    return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0;
+  }
+
+  var floorVars = safeDeepClone(INITIAL_FLOOR_VARS);
+  var chatVars = safeDeepClone(INITIAL_CHAT_VARS);
   var eventBus = Object.create(null);
 
   function localEventOn(name, fn) {
@@ -1294,35 +1355,80 @@ export function buildOfflineShimScript({ cardId = '', userName = 'User', charNam
     notifyOffline('triggerSlash');
     return Promise.resolve('');
   }
-  function safeGetChatMessages() {
-    return [];
+  function safeGetCurrentMessageId() {
+    return FLOOR_IDX;
   }
-  function safeGetVariables() {
-    try { return JSON.parse(JSON.stringify(localVars)); } catch (_) { return Object.assign({}, localVars); }
+  function safeGetLastMessageId() {
+    return Math.max(0, TOTAL_FLOORS - 1);
   }
-  function safeReplaceVariables(nextVars) {
-    localVars = Object.create(null);
-    if (nextVars && typeof nextVars === 'object') {
-      Object.assign(localVars, nextVars);
+  function safeGetVariables(option) {
+    var opt = option && typeof option === 'object' ? option : {};
+    var type = opt.type;
+    if (type === 'message') {
+      return hasOwnKeys(floorVars) ? safeDeepClone(floorVars) : safeDeepClone(chatVars);
     }
-    return safeGetVariables();
-  }
-  function safeInsertOrAssignVariables(patch) {
-    if (patch && typeof patch === 'object') {
-      Object.assign(localVars, patch);
+    if (type === 'chat') {
+      return hasOwnKeys(chatVars) ? safeDeepClone(chatVars) : safeDeepClone(floorVars);
     }
-    return safeGetVariables();
+    return safeDeepClone(Object.assign({}, chatVars, floorVars));
   }
-  function safeUpdateVariablesWith(updater) {
+  function syncStContextRefs() {
+    if (typeof stContext !== 'undefined' && stContext) {
+      stContext.chatMetadata.variables = chatVars;
+      if (stContext.chat[FLOOR_IDX]) {
+        stContext.chat[FLOOR_IDX].variables = [floorVars];
+      }
+    }
+  }
+  function safeReplaceVariables(nextVars, option) {
+    var opt = option && typeof option === 'object' ? option : {};
+    var targetIsChat = opt.type === 'chat';
+    var nextObj = (nextVars && typeof nextVars === 'object' && !Array.isArray(nextVars))
+      ? safeDeepClone(nextVars)
+      : {};
+    if (targetIsChat) chatVars = nextObj;
+    else floorVars = nextObj;
+    syncStContextRefs();
+    return safeGetVariables(opt);
+  }
+  function safeInsertOrAssignVariables(patch, option) {
+    var opt = option && typeof option === 'object' ? option : {};
+    if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+      if (opt.type === 'chat') Object.assign(chatVars, safeDeepClone(patch));
+      else Object.assign(floorVars, safeDeepClone(patch));
+      syncStContextRefs();
+    }
+    return safeGetVariables(opt);
+  }
+  function safeUpdateVariablesWith(updater, option) {
+    var opt = option && typeof option === 'object' ? option : {};
     if (typeof updater === 'function') {
-      var next = updater(safeGetVariables());
-      if (next && typeof next === 'object') return safeReplaceVariables(next);
+      var next = updater(safeGetVariables(opt));
+      if (next && typeof next === 'object') return safeReplaceVariables(next, opt);
     }
-    return safeGetVariables();
+    return safeGetVariables(opt);
   }
-  function safeDeleteVariable(key) {
-    if (key in localVars) delete localVars[key];
-    return safeGetVariables();
+  function safeDeleteVariable(key, option) {
+    var opt = option && typeof option === 'object' ? option : {};
+    var store = opt.type === 'chat' ? chatVars : floorVars;
+    if (key in store) delete store[key];
+    syncStContextRefs();
+    return safeGetVariables(opt);
+  }
+  function safeGetChatMessages(range, option) {
+    var activeVars = safeGetVariables({ type: 'message' });
+    return [{
+      message_id: FLOOR_IDX,
+      name: FLOOR_IS_USER ? USER_NAME : CHAR_NAME,
+      role: FLOOR_IS_USER ? 'user' : 'assistant',
+      is_user: FLOOR_IS_USER,
+      is_hidden: false,
+      message: FLOOR_MESSAGE,
+      swipe_id: 0,
+      swipes: [FLOOR_MESSAGE],
+      data: activeVars,
+      swipes_data: [safeDeepClone(activeVars)]
+    }];
   }
   function safeOnlineBlocked(action, fallback) {
     return function() {
@@ -1343,8 +1449,8 @@ export function buildOfflineShimScript({ cardId = '', userName = 'User', charNam
     setChatMessages: safeOnlineBlocked('setChatMessages', undefined),
     createChatMessages: safeOnlineBlocked('createChatMessages', undefined),
     deleteChatMessages: safeOnlineBlocked('deleteChatMessages', undefined),
-    getLastMessageId: function() { return FLOOR_IDX; },
-    getCurrentMessageId: function() { return FLOOR_IDX; },
+    getLastMessageId: safeGetLastMessageId,
+    getCurrentMessageId: safeGetCurrentMessageId,
     getIframeName: function() { return CARD_ID; },
     getVariables: safeGetVariables,
     replaceVariables: safeReplaceVariables,
@@ -1398,14 +1504,26 @@ export function buildOfflineShimScript({ cardId = '', userName = 'User', charNam
   if (typeof window.generate === 'undefined') window.generate = tavernHelperApi.generate;
   if (typeof window.generateRaw === 'undefined') window.generateRaw = tavernHelperApi.generateRaw;
 
+  var stContext = null;
   if (typeof window.SillyTavern === 'undefined') {
-    var stContext = {
-      chat: [],
+    var stChat = new Array(TOTAL_FLOORS);
+    stChat[FLOOR_IDX] = {
+      name: FLOOR_IS_USER ? USER_NAME : CHAR_NAME,
+      is_user: FLOOR_IS_USER,
+      mes: FLOOR_MESSAGE,
+      swipe_id: 0,
+      swipes: [FLOOR_MESSAGE],
+      variables: [floorVars]
+    };
+    stContext = {
+      chat: stChat,
       characters: [],
       characterId: 0,
       name1: USER_NAME,
       name2: CHAR_NAME,
-      chatMetadata: {},
+      chatMetadata: {
+        variables: chatVars
+      },
       extensionSettings: {},
       event_types: {},
       eventSource: {
@@ -1599,6 +1717,11 @@ export function createSrcContent(rawHtml, options = {}) {
     userName: options.userName,
     charName: options.charName,
     floorIdx: options.floorIdx,
+    totalFloors: options.totalFloors,
+    floorVariables: options.floorVariables,
+    chatVariables: options.chatVariables,
+    floorMessage: options.floorMessage,
+    floorIsUser: options.floorIsUser,
   });
   const heightScript = buildHeightMeasureScript(cardId);
 
@@ -1807,6 +1930,11 @@ export function createCardIframeElement(rawHtml, context = {}) {
     userName: context.userName,
     charName: context.charName,
     floorIdx: context.floorIdx,
+    totalFloors: context.totalFloors,
+    floorVariables: context.floorVariables,
+    chatVariables: context.chatVariables,
+    floorMessage: context.floorMessage,
+    floorIsUser: context.floorIsUser,
   });
 
   const observer = getLazyObserver();

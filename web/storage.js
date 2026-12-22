@@ -26,6 +26,35 @@ function normKey(name) {
   return String(name || '').trim().toLowerCase();
 }
 
+function isPlainNonEmptyObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0;
+}
+
+function cloneVariablesObject(val) {
+  if (!isPlainNonEmptyObject(val)) return null;
+  try {
+    const cloned = JSON.parse(JSON.stringify(val));
+    return isPlainNonEmptyObject(cloned) ? cloned : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveMessageVariables(rawVars, swipeId = 0) {
+  if (!rawVars || typeof rawVars !== 'object') return null;
+  if (Array.isArray(rawVars)) {
+    const idx = typeof swipeId === 'number' && Number.isInteger(swipeId) && swipeId >= 0 ? swipeId : 0;
+    const primary = cloneVariablesObject(rawVars[idx]);
+    if (primary) return primary;
+    for (let i = rawVars.length - 1; i >= 0; i--) {
+      const fallback = cloneVariablesObject(rawVars[i]);
+      if (fallback) return fallback;
+    }
+    return null;
+  }
+  return cloneVariablesObject(rawVars);
+}
+
 function createDefaultGroup(charId) {
   return {
     id: `grp_def_${charId}`,
@@ -597,7 +626,7 @@ export function migrateV1ToV2(raw) {
       mergeCharacterRegexRules(v2, charObj.id, arch.snapshotRegex);
     }
 
-    v2.archives.push({
+    const migratedArch = {
       id: arch.id || genId('arch'),
       characterId: charObj.id,
       groupId: charObj.defaultGroupId,
@@ -609,7 +638,12 @@ export function migrateV1ToV2(raw) {
       createdAt: arch.createdAt || Date.now(),
       updatedAt: arch.updatedAt || Date.now(),
       messages: Array.isArray(arch.messages) ? arch.messages : [],
-    });
+    };
+    const migratedChatVars = cloneVariablesObject(arch.chat_variables);
+    if (migratedChatVars) {
+      migratedArch.chat_variables = migratedChatVars;
+    }
+    v2.archives.push(migratedArch);
   }
 
   return v2;
@@ -678,7 +712,7 @@ export function normalizeVaultState(raw) {
       ? arch.groupId
       : charObj.defaultGroupId;
 
-    state.archives.push({
+    const normalizedArch = {
       id: arch.id || genId('arch'),
       characterId: charObj.id,
       groupId: validGroupId,
@@ -690,7 +724,12 @@ export function normalizeVaultState(raw) {
       createdAt: arch.createdAt || Date.now(),
       updatedAt: arch.updatedAt || Date.now(),
       messages: Array.isArray(arch.messages) ? arch.messages : [],
-    });
+    };
+    const chatVars = cloneVariablesObject(arch.chat_variables);
+    if (chatVars) {
+      normalizedArch.chat_variables = chatVars;
+    }
+    state.archives.push(normalizedArch);
   }
 
   const validCharIds = new Set(state.characters.map(c => c.id));
@@ -1122,7 +1161,7 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
     swipes[swipeId] = baseText;
   }
 
-  return {
+  const floorObj = {
     id: msg.id || ('m_' + Date.now() + '_' + index + '_' + Math.random().toString(36).slice(2, 6)),
     name: speaker,
     is_user: isUser,
@@ -1131,6 +1170,11 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
     swipes,
     mes: swipes[swipeId] ?? baseText,
   };
+  const msgVars = resolveMessageVariables(msg.variables, swipeId);
+  if (msgVars) {
+    floorObj.variables = msgVars;
+  }
+  return floorObj;
 }
 
 /**
@@ -1182,24 +1226,32 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
             } : r))
           : [];
 
+        const archiveObj = {
+          id: genId('arch'),
+          characterId: '',
+          groupId: '',
+          title: obj.title || `${charName} · 聊天归档`,
+          charName,
+          userName,
+          cssThemeId: obj.cssThemeId || '',
+          customCss: obj.customCss || '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          messages: rawMsgs.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
+        };
+        const chatVars = cloneVariablesObject(
+          obj.chat_variables ?? obj.chatMetadata?.variables ?? obj.chat_metadata?.variables
+        );
+        if (chatVars) {
+          archiveObj.chat_variables = chatVars;
+        }
+
         return {
           targetCharacter: { name: charName, avatar: charAvatar },
           targetGroup: targetGroup && String(targetGroup).trim() ? String(targetGroup).trim() : null,
           activePresetName,
           importedCharacterRegex: [...rawCharRegex, ...rawPresetRegex],
-          archive: {
-            id: genId('arch'),
-            characterId: '',
-            groupId: '',
-            title: obj.title || `${charName} · 聊天归档`,
-            charName,
-            userName,
-            cssThemeId: obj.cssThemeId || '',
-            customCss: obj.customCss || '',
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            messages: rawMsgs.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
-          },
+          archive: archiveObj,
         };
       }
     } catch (err) {
@@ -1218,9 +1270,11 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
       let startIdx = 0;
 
       const first = parsedLines[0];
+      let jsonlChatVars = null;
       if (first && first.mes === undefined && (first.user_name || first.character_name || first.chat_metadata)) {
         userName = first.user_name || userName;
         charName = first.character_name || charName;
+        jsonlChatVars = cloneVariablesObject(first.chat_metadata?.variables ?? first.chat_variables);
         startIdx = 1;
       } else {
         const firstAi = parsedLines.find(x => x && !x.is_user && x.name);
@@ -1230,23 +1284,27 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
       }
 
       const msgLines = parsedLines.slice(startIdx).filter(x => x && (x.mes !== undefined || x.swipes));
+      const archiveObj = {
+        id: genId('arch'),
+        characterId: '',
+        groupId: '',
+        title: `${charName} · ${cleanTitle}`,
+        charName,
+        userName,
+        cssThemeId: '',
+        customCss: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages: msgLines.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
+      };
+      if (jsonlChatVars) {
+        archiveObj.chat_variables = jsonlChatVars;
+      }
       return {
         targetCharacter: { name: charName, avatar: '' },
         targetGroup: defaultGroup && defaultGroup !== DEFAULT_GROUP_NAME ? defaultGroup : null,
         importedCharacterRegex: [],
-        archive: {
-          id: genId('arch'),
-          characterId: '',
-          groupId: '',
-          title: `${charName} · ${cleanTitle}`,
-          charName,
-          userName,
-          cssThemeId: '',
-          customCss: '',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          messages: msgLines.map((m, idx) => normalizeFloor(m, idx, charName, userName)),
-        },
+        archive: archiveObj,
       };
     } catch (_) {
       // Not valid JSONL, treat as plain text below

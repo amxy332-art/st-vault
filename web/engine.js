@@ -66,42 +66,45 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
       : [];
 
   try {
-    if (trimList.length === 0) {
-      // Convert ST {{match}} shorthand to $&
-      const normalizedReplace = replaceTemplate.replace(/\{\{match\}\}/gi, '$&');
-      return text.replace(regex, normalizedReplace);
-    }
+    const cleanStr = (val) => {
+      if (typeof val !== 'string') return '';
+      if (trimList.length === 0) return val;
+      let out = val;
+      for (const t of trimList) {
+        out = out.split(replaceMacros(t, macroCtx)).join('');
+      }
+      return out;
+    };
 
-    // Full SillyTavern trimStrings group post-processing
+    // Single-pass safe replacer: avoids cascading replacement when captured text contains $,
+    // preserves $' / $` inside large HTML/JS status bar bodies, and only expands $1..$N within groupCount.
     return text.replace(regex, (...args) => {
       const hasNamedGroups = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
       const groupsObj = hasNamedGroups ? args[args.length - 1] : null;
       const fullMatch = args[0];
-      const groupCount = hasNamedGroups ? args.length - 3 : args.length - 2;
+      const groupCount = hasNamedGroups ? args.length - 4 : args.length - 3;
 
-      const cleanStr = (val) => {
-        if (typeof val !== 'string') return '';
-        let out = val;
-        for (const t of trimList) {
-          out = out.split(replaceMacros(t, macroCtx)).join('');
+      return replaceTemplate.replace(/\{\{match\}\}|\$(\$|&|<([^>]+)>|(\d+))/gi, (token, spec, namedGroup, numStr) => {
+        if (token.toLowerCase() === '{{match}}') {
+          return cleanStr(fullMatch);
         }
-        return out;
-      };
-
-      let result = replaceTemplate.replace(/\{\{match\}\}/gi, () => cleanStr(fullMatch));
-      result = result.replace(/\$\&/g, () => cleanStr(fullMatch));
-
-      if (groupsObj) {
-        result = result.replace(/\$<([^>]+)>/g, (_, gName) => cleanStr(groupsObj[gName] ?? ''));
-      }
-      result = result.replace(/\$(\d+)/g, (m, numStr) => {
-        const idx = parseInt(numStr, 10);
-        if (idx >= 1 && idx <= groupCount) {
-          return cleanStr(args[idx] ?? '');
+        if (spec === '$') return '$';
+        if (spec === '&') return cleanStr(fullMatch);
+        if (namedGroup !== undefined) {
+          if (groupsObj && Object.prototype.hasOwnProperty.call(groupsObj, namedGroup)) {
+            return cleanStr(groupsObj[namedGroup] ?? '');
+          }
+          return token;
         }
-        return m;
+        if (numStr !== undefined) {
+          const idx = parseInt(numStr, 10);
+          if (idx >= 1 && idx <= groupCount) {
+            return cleanStr(args[idx] ?? '');
+          }
+          return token;
+        }
+        return token;
       });
-      return result;
     });
   } catch (err) {
     console.warn('[ST Vault] Regex replace error:', rule.name, err);
@@ -356,7 +359,7 @@ function extractFencedCodeBlocks(src, codePlaceholders) {
     let codeBody = '';
 
     // Single-line inline fence e.g. ```html <div>...</div>```
-    const inlineM = rawBlock.match(/^[ \t]{0,3}(`{3,})([a-zA-Z0-9_+-]*)[ \t]+([\s\S]*?)\1[ \t]*$/);
+    const inlineM = rawBlock.match(/^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]+([\s\S]*?)\1[ \t]*$/);
     if (inlineM && !rawBlock.includes('\n')) {
       lang = inlineM[2] || '';
       codeBody = inlineM[3] || '';
@@ -364,7 +367,7 @@ function extractFencedCodeBlocks(src, codePlaceholders) {
       const firstNl = rawBlock.indexOf('\n');
       if (firstNl !== -1) {
         const headerLine = rawBlock.slice(0, firstNl).replace(/\r$/, '');
-        const openM = headerLine.match(/^[ \t]{0,3}(?:`{3,}|~{3,})([a-zA-Z0-9_+-]*)/);
+        const openM = headerLine.match(/^[ \t]*(?:`{3,}|~{3,})([a-zA-Z0-9_+-]*)/);
         lang = openM ? (openM[1] || '') : '';
 
         let rest = rawBlock.slice(firstNl + 1);
@@ -392,34 +395,65 @@ function extractFencedCodeBlocks(src, codePlaceholders) {
 }
 
 /**
- * Convert 4-space (or tab) indented Markdown code blocks whose dedented content
+ * Convert 4-space (or tab) indented Markdown code blocks (including consecutive
+ * indented blocks separated by internal blank lines) whose dedented content
  * qualifies as frontend HTML into <pre><code> placeholders so Track B catches them
  * without turning indented Chinese novel prose into code blocks.
  */
 function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
   if (!src || !/(?:^|\n)(?: {4}|\t)/.test(src)) return src;
   const segments = src.split(/\n{2,}/);
-  let changed = false;
-
-  const mapped = segments.map((seg) => {
+  const isIndentedCodeLikeSegment = (seg) => {
     const lines = seg.split('\n');
     const nonEmpty = lines.filter(l => l.trim().length > 0);
-    if (nonEmpty.length === 0) return seg;
-    const allIndented = nonEmpty.every(l => /^(?: {4}|\t)/.test(l));
-    if (!allIndented) return seg;
-
-    const dedented = lines.map(l => l.replace(/^(?: {4}|\t)/, '')).join('\n');
-    if (!isFrontendHtml(dedented)) return seg;
-
-    changed = true;
-    const idx = codePlaceholders.length;
-    codePlaceholders.push(
-      `<pre class="st-codeblock" data-lang=""><code>${escapeCodeHtml(dedented)}</code></pre>`
+    if (nonEmpty.length === 0 || !nonEmpty.every(l => /^(?: {4}|\t)/.test(l))) {
+      return false;
+    }
+    const dedented = nonEmpty.map(l => l.replace(/^(?: {4}|\t)/, '').trim());
+    return dedented.some(l =>
+      l.startsWith('<') ||
+      /<\/?[a-zA-Z]/.test(l) ||
+      /^[.@#][a-zA-Z_-]|\{$|\}$/.test(l)
     );
-    return `\u0000CODEBLOCK_${idx}\u0000`;
-  });
+  };
 
-  return changed ? mapped.join('\n\n') : src;
+  let changed = false;
+  const outSegments = [];
+  let i = 0;
+
+  while (i < segments.length) {
+    if (!isIndentedCodeLikeSegment(segments[i])) {
+      outSegments.push(segments[i]);
+      i += 1;
+      continue;
+    }
+
+    // Group consecutive indented HTML/CSS segments separated by blank lines
+    let j = i;
+    while (j < segments.length && isIndentedCodeLikeSegment(segments[j])) {
+      j += 1;
+    }
+
+    const mergedRaw = segments.slice(i, j).join('\n\n');
+    const dedented = mergedRaw
+      .split('\n')
+      .map(l => l.replace(/^(?: {4}|\t)/, ''))
+      .join('\n');
+
+    if (isFrontendHtml(dedented)) {
+      changed = true;
+      const idx = codePlaceholders.length;
+      codePlaceholders.push(
+        `<pre class="st-codeblock" data-lang=""><code>${escapeCodeHtml(dedented)}</code></pre>`
+      );
+      outSegments.push(`\u0000CODEBLOCK_${idx}\u0000`);
+    } else {
+      for (let k = i; k < j; k++) outSegments.push(segments[k]);
+    }
+    i = j;
+  }
+
+  return changed ? outSegments.join('\n\n') : src;
 }
 
 /**
