@@ -13,7 +13,7 @@
 
 const FRONTEND_DOC_RE = /<(?:!doctype|html|head|body)(?=[\s/>])/i;
 const FRONTEND_ACTIVE_TAG_RE = /<(?:style|script)(?=[\s/>])/i;
-const FRONTEND_UI_TAG_RE = /<(?:div|section|main|svg|canvas|button|table|form)(?=[\s/>])/i;
+const FRONTEND_UI_TAG_RE = /<(?:div|section|main|details|article|aside|header|footer|nav|figure|fieldset|dialog|svg|canvas|button|table|form|ul|ol)(?=[\s/>])/i;
 
 /**
  * Determine whether a code snippet qualifies as a renderable frontend HTML card.
@@ -38,6 +38,7 @@ export function isFrontendHtml(code) {
      1) Bare complete HTML documents (<!DOCTYPE / <html / <head to closing)
      2) Bare interactive component blocks containing <script>...</script> plus
         immediately adjacent <style>, <link>/<meta>, and top-level HTML containers
+     3) Bare self-contained <style>...</style> + UI container cards (e.g. pure CSS cards)
    - Never swallows normal novel prose or <details class="st-cot"> thinking blocks
    ========================================================================== */
 
@@ -75,9 +76,9 @@ export function findFencedCodeRanges(text) {
       const fenceLen = fence.length;
       const rest = openMatch[2] || '';
 
-      // Single-line inline fence e.g. ```html <div>...</div>```
-      const inlineCloseIdx = rest.indexOf(fence);
-      if (inlineCloseIdx !== -1 && fenceChar === '`') {
+      // Single-line inline fence e.g. ```html <div>...</div>``` or ```html<!DOCTYPE ...></html>```
+      const inlineCloseIdx = fenceChar === '`' ? rest.lastIndexOf(fence) : -1;
+      if (inlineCloseIdx !== -1) {
         const startIdx = pos + line.indexOf(fence);
         const endIdx = pos + line.indexOf(fence) + fenceLen + inlineCloseIdx + fenceLen;
         ranges.push([startIdx, endIdx]);
@@ -286,46 +287,53 @@ function parseTopLevelHtmlUnit(src, pos) {
 
   if (tagName === 'style') {
     if (isSelfClosing) {
-      return { type: 'style', start: pos, end: openEnd, hasScript: false };
+      return { type: 'style', start: pos, end: openEnd, hasScript: false, hasStyle: true };
     }
     const closeM = src.slice(openEnd).match(/<\/style\s*>/i);
     if (!closeM) return null;
-    return { type: 'style', start: pos, end: openEnd + closeM.index + closeM[0].length, hasScript: false };
+    return { type: 'style', start: pos, end: openEnd + closeM.index + closeM[0].length, hasScript: false, hasStyle: true };
   }
 
   if (tagName === 'title') {
     const closeM = src.slice(openEnd).match(/<\/title\s*>/i);
     if (!closeM) return null;
-    return { type: 'meta', start: pos, end: openEnd + closeM.index + closeM[0].length, hasScript: false };
+    return { type: 'meta', start: pos, end: openEnd + closeM.index + closeM[0].length, hasScript: false, hasStyle: false };
   }
 
   if (TRACK_A_VOID_META_TAGS.has(tagName)) {
-    return { type: 'meta', start: pos, end: openEnd, hasScript: false };
+    return { type: 'meta', start: pos, end: openEnd, hasScript: false, hasStyle: false };
   }
 
   if (TRACK_A_CONTAINER_TAGS.has(tagName)) {
     if (isSelfClosing) {
-      return { type: 'container', start: pos, end: openEnd, hasScript: false };
+      return { type: 'container', start: pos, end: openEnd, hasScript: false, hasStyle: false };
     }
     const closeEnd = findMatchingCloseTag(src, tagName, openEnd, true);
     if (closeEnd === -1) return null;
     const raw = src.slice(pos, closeEnd);
-    return { type: 'container', start: pos, end: closeEnd, hasScript: /<script(?=[\s/>])/i.test(raw) };
+    return {
+      type: 'container',
+      start: pos,
+      end: closeEnd,
+      hasScript: /<script(?=[\s/>])/i.test(raw),
+      hasStyle: /<style(?=[\s/>])/i.test(raw),
+    };
   }
 
   return null;
 }
 
 /**
- * Scan a non-fenced text segment and extract Track A bare HTML documents &
- * bare <script>-powered interactive component clusters into `cards`.
+ * Scan a non-fenced text segment and extract Track A bare HTML documents,
+ * bare <script>-powered interactive clusters, and bare <style> + UI container cards into `cards`.
  */
 function extractTrackAFromSegment(segment, cards) {
   if (!segment || !segment.includes('<')) return segment;
 
-  // Quick pre-filter: Track A only extracts bare full documents (<!doctype/<html/<head/<body)
-  // OR bare interactive blocks containing <script>
-  if (!FRONTEND_DOC_RE.test(segment) && !/<script(?=[\s/>])/i.test(segment)) {
+  // Quick pre-filter: bare full doc, <script> block, or <style> paired with a UI container
+  const hasDocOrScript = FRONTEND_DOC_RE.test(segment) || /<script(?=[\s/>])/i.test(segment);
+  const hasStyleAndUi = /<style(?=[\s/>])/i.test(segment) && FRONTEND_UI_TAG_RE.test(segment);
+  if (!hasDocOrScript && !hasStyleAndUi) {
     return segment;
   }
 
@@ -389,8 +397,10 @@ function extractTrackAFromSegment(segment, cards) {
       u.type === 'doctype' || u.type === 'html' || u.type === 'head' || u.type === 'body'
     );
     const hasScript = trimmedCluster.some(u => u.hasScript);
+    const hasStyle = trimmedCluster.some(u => u.hasStyle || u.type === 'style');
+    const hasContainer = trimmedCluster.some(u => u.type === 'container');
 
-    if (!hasDocTag && !hasScript) continue;
+    if (!hasDocTag && !hasScript && !(hasStyle && hasContainer)) continue;
 
     const spanStart = trimmedCluster[0].start;
     const spanEnd = trimmedCluster[trimmedCluster.length - 1].end;
@@ -403,7 +413,7 @@ function extractTrackAFromSegment(segment, cards) {
     replacements.push({
       start: spanStart,
       end: spanEnd,
-      placeholder: `\n\n<!--ST_SANDBOX_CARD_${cardIdx}-->\n\n`,
+      placeholder: `\n\n\u0000SANDBOXCARD_${cardIdx}\u0000\n\n`,
     });
   }
 
@@ -421,15 +431,18 @@ function extractTrackAFromSegment(segment, cards) {
 }
 
 /**
- * Track A entry point: extract bare frontend HTML documents & interactive
- * component blocks outside fenced code blocks into <!--ST_SANDBOX_CARD_N--> placeholders.
+ * Track A entry point: extract bare frontend HTML documents, interactive
+ * component blocks, and self-contained <style>+UI cards outside fenced code blocks
+ * into sanitizer-safe \u0000SANDBOXCARD_N\u0000 placeholders.
  */
 export function extractBareFrontendCards(text, existingCards = null) {
   const cards = Array.isArray(existingCards) ? existingCards : [];
   if (!text || typeof text !== 'string') {
     return { text: '', cards };
   }
-  if (!FRONTEND_DOC_RE.test(text) && !/<script(?=[\s/>])/i.test(text)) {
+  const hasDocOrScript = FRONTEND_DOC_RE.test(text) || /<script(?=[\s/>])/i.test(text);
+  const hasStyleAndUi = /<style(?=[\s/>])/i.test(text) && FRONTEND_UI_TAG_RE.test(text);
+  if (!hasDocOrScript && !hasStyleAndUi) {
     return { text, cards };
   }
 

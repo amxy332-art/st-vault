@@ -451,9 +451,20 @@ export function mergeCharacterRegexRules(state, characterId, incomingRules = [],
     const sig = regexSignature(rule);
     if (existingBySig.has(sig)) {
       const prev = existingBySig.get(sig);
-      // If previously ungrouped and now carries a group, assign it cleanly
-      if (prev && !prev.groupId && resolvedGroupId) {
-        prev.groupId = resolvedGroupId;
+      if (prev) {
+        // If previously ungrouped and now carries a group, assign it cleanly
+        if (!prev.groupId && resolvedGroupId) {
+          prev.groupId = resolvedGroupId;
+        }
+        // Backfill SillyTavern promptOnly / markdownOnly / placement flags onto previously stored rules
+        prev.promptOnly = Boolean(rule.promptOnly);
+        prev.markdownOnly = Boolean(rule.markdownOnly);
+        if (Array.isArray(rule.placement) && rule.placement.length > 0) {
+          prev.placement = [...rule.placement];
+        }
+        if (prev.promptOnly === true && prev.markdownOnly !== true) {
+          prev.enabled = false;
+        }
       }
       continue;
     }
@@ -559,15 +570,41 @@ function normalizeRegexRuleItem(rule, idx, validCharIds, validGroupIds) {
   const characterId = isChar ? rule.characterId : null;
   const groupId = rule.groupId && validGroupIds.has(rule.groupId) ? rule.groupId : null;
 
+  const promptOnly = Boolean(rule.promptOnly ?? rule.prompt_only);
+  const markdownOnly = Boolean(rule.markdownOnly ?? rule.markdown_only);
+  const rawPlacement = Array.isArray(rule.placement)
+    ? rule.placement.map(Number).filter(Number.isFinite)
+    : null;
+  let scope = rule.scope === 'ai' || rule.scope === 'user' || rule.scope === 'all' ? rule.scope : null;
+  if (!scope && rawPlacement && rawPlacement.length > 0) {
+    const hasUser = rawPlacement.includes(1);
+    const hasAi = rawPlacement.includes(2);
+    if (hasAi && !hasUser) scope = 'ai';
+    else if (hasUser && !hasAi) scope = 'user';
+    else scope = 'all';
+  }
+  scope = scope || 'all';
+  const placement = rawPlacement && rawPlacement.length > 0
+    ? rawPlacement
+    : (scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2]);
+  const isPromptOnlyOnly = promptOnly === true && markdownOnly !== true;
+
   return {
     id: rule.id || genId('rx'),
-    name: String(rule.name || rule.scriptName || '未命名正则'),
+    name: String(rule.name || rule.scriptName || rule.script_name || '未命名正则'),
     findRegex: String(rule.findRegex),
-    replaceString: String(rule.replaceString ?? ''),
-    trimStrings: Array.isArray(rule.trimStrings) ? rule.trimStrings : [],
+    replaceString: String(rule.replaceString ?? rule.replace_string ?? ''),
+    trimStrings: Array.isArray(rule.trimStrings)
+      ? rule.trimStrings
+      : (Array.isArray(rule.trim_strings) ? rule.trim_strings : []),
     mode: rule.mode === 'direct' ? 'direct' : 'surface',
-    scope: rule.scope === 'ai' || rule.scope === 'user' ? rule.scope : 'all',
-    enabled: rule.enabled !== undefined ? Boolean(rule.enabled) : !Boolean(rule.disabled),
+    scope,
+    placement,
+    promptOnly,
+    markdownOnly,
+    enabled: isPromptOnlyOnly
+      ? false
+      : (rule.enabled !== undefined ? Boolean(rule.enabled) : !Boolean(rule.disabled)),
     bindType,
     characterId,
     groupId,
@@ -597,6 +634,17 @@ export function migrateV1ToV2(raw) {
   const rawGlobalRules = Array.isArray(raw?.regexRules) ? raw.regexRules : structuredClone(DEFAULT_REGEX_RULES);
   rawGlobalRules.forEach((r, idx) => {
     if (!r || !r.findRegex) return;
+    const promptOnly = Boolean(r.promptOnly ?? r.prompt_only);
+    const markdownOnly = Boolean(r.markdownOnly ?? r.markdown_only);
+    const rawPlacement = Array.isArray(r.placement)
+      ? r.placement.map(Number).filter(Number.isFinite)
+      : null;
+    const scope = r.scope === 'ai' || r.scope === 'user' ? r.scope : 'all';
+    const placement = rawPlacement && rawPlacement.length > 0
+      ? rawPlacement
+      : (scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2]);
+    const isPromptOnlyOnly = promptOnly === true && markdownOnly !== true;
+
     v2.regexRules.push({
       id: r.id || genId('rx'),
       name: String(r.name || r.scriptName || '未命名正则'),
@@ -604,8 +652,13 @@ export function migrateV1ToV2(raw) {
       replaceString: String(r.replaceString ?? ''),
       trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
       mode: r.mode === 'direct' ? 'direct' : 'surface',
-      scope: r.scope === 'ai' || r.scope === 'user' ? r.scope : 'all',
-      enabled: r.enabled !== undefined ? Boolean(r.enabled) : !Boolean(r.disabled),
+      scope,
+      placement,
+      promptOnly,
+      markdownOnly,
+      enabled: isPromptOnlyOnly
+        ? false
+        : (r.enabled !== undefined ? Boolean(r.enabled) : !Boolean(r.disabled)),
       bindType: 'global',
       characterId: null,
       groupId: null,

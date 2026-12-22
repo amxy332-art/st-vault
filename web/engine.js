@@ -28,26 +28,77 @@ export function replaceMacros(text, context = {}) {
 }
 
 /**
- * Parse a SillyTavern findRegex string such as "/<tag>([\\s\\S]*?)<\\/tag>/gi"
- * or a plain pattern string into a compiled RegExp.
+ * Return true if a rule is marked prompt-only in SillyTavern (promptOnly && !markdownOnly),
+ * which MUST be hard-skipped during reading display rendering.
+ */
+export function isPromptOnlyRule(rule) {
+  return Boolean(rule && rule.promptOnly === true && rule.markdownOnly !== true);
+}
+
+/**
+ * Unescape `\/` -> `/` inside `/pattern/flags` regex bodies while preserving `\\/`,
+ * preventing SyntaxError: Invalid escape under Unicode (`u` / `v`) flags.
+ */
+export function unescapeRegexSlashes(body) {
+  if (!body || typeof body !== 'string' || !body.includes('\\/')) return body;
+  let out = '';
+  let i = 0;
+  const len = body.length;
+  while (i < len) {
+    if (body[i] === '\\' && i + 1 < len) {
+      if (body[i + 1] === '/') {
+        out += '/';
+        i += 2;
+        continue;
+      }
+      out += body[i] + body[i + 1];
+      i += 2;
+      continue;
+    }
+    out += body[i];
+    i += 1;
+  }
+  return out;
+}
+
+function escapeLiteralRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Parse a SillyTavern findRegex string such as "/<wa_sky\\s+time=\"(.*?)\">[\\s\\S]*?<\\/wa_sky>/is",
+ * "/<cen_postal>([\\s\\S]*?)<\\/cen_postal>/i", or a plain pattern like "<StatusPlaceHolderImpl/>"
+ * into a compiled RegExp. Always ensures `g` flag (unless `y` is set) so multiple matches are
+ * stably replaced even when the source rule omits `g`.
  */
 export function compileStRegex(patternInput, defaultFlags = 'gm', macroCtx = null) {
   if (!patternInput || typeof patternInput !== 'string') return null;
   const raw = macroCtx ? replaceMacros(patternInput, macroCtx) : patternInput;
   const trimmed = raw.trim();
+  if (!trimmed) return null;
 
-  // Match /pattern/flags syntax used by SillyTavern (allows g, i, m, s, u, d, v, y)
+  // Match /pattern/flags syntax used by SillyTavern (supports d, g, i, m, s, u, v, y)
   const slashMatch = trimmed.match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
   try {
     if (slashMatch) {
-      const body = slashMatch[1];
-      const rawFlags = slashMatch[2] || '';
-      const flags = rawFlags
-        ? Array.from(new Set(rawFlags.split(''))).join('')
-        : 'g';
+      const body = unescapeRegexSlashes(slashMatch[1]);
+      const flagSet = new Set((slashMatch[2] || '').split('').filter(Boolean));
+      if (!flagSet.has('g') && !flagSet.has('y')) {
+        flagSet.add('g');
+      }
+      const flags = Array.from(flagSet).join('');
       return new RegExp(body, flags);
     }
-    return new RegExp(raw, defaultFlags);
+    const defaultSet = new Set(String(defaultFlags || 'gm').split('').filter(Boolean));
+    if (!defaultSet.has('g') && !defaultSet.has('y')) {
+      defaultSet.add('g');
+    }
+    const flags = Array.from(defaultSet).join('');
+    try {
+      return new RegExp(raw, flags);
+    } catch (_) {
+      return new RegExp(escapeLiteralRegExp(trimmed), flags);
+    }
   } catch (err) {
     console.warn('[ST Vault] Invalid regex skipped:', patternInput, err);
     return null;
@@ -59,6 +110,9 @@ export function compileStRegex(patternInput, defaultFlags = 'gm', macroCtx = nul
  */
 export function runSingleRegexRule(text, rule, macroCtx = {}) {
   if (!text || !rule || !rule.enabled) return text;
+  const isSurfaceRule = (rule.mode || 'surface') === 'surface';
+  if (isSurfaceRule && isPromptOnlyRule(rule)) return text;
+
   const regex = compileStRegex(rule.findRegex, rule.flags || 'gm', macroCtx);
   if (!regex) return text;
 
@@ -68,7 +122,6 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
     : typeof rule.trimStrings === 'string'
       ? rule.trimStrings.split('\n').map(s => s.trim()).filter(Boolean)
       : [];
-  const isSurfaceRule = (rule.mode || 'surface') === 'surface';
 
   try {
     const cleanStr = (val) => {
@@ -82,7 +135,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
     };
 
     // Single-pass safe replacer: avoids cascading replacement when captured text contains $,
-    // preserves $' / $` inside large HTML/JS status bar bodies, and only expands $1..$N within groupCount.
+    // preserves $' / $` inside large HTML/JS status bar bodies, and cleanly expands $1..$N & named groups.
     return text.replace(regex, (...args) => {
       const hasNamedGroups = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
       const groupsObj = hasNamedGroups ? args[args.length - 1] : null;
@@ -112,8 +165,10 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
       });
 
       // When a surface regex replacement outputs a fenced code block (``` or ~~~),
-      // pad newlines before/after so adjacent prose never breaks fence detection.
+      // pad newlines before/after and ensure fences after '>' start on a new line
+      // so adjacent prose or wrapper tags never break fence detection.
       if (isSurfaceRule && /(?:`{3,}|~{3,})/.test(replaced)) {
+        replaced = replaced.replace(/(>)[ \t]*((?:`{3,}|~{3,})[a-zA-Z0-9_+-]*(?:\r?\n|$))/g, '$1\n\n$2');
         if (!replaced.startsWith('\n')) replaced = '\n\n' + replaced;
         if (!replaced.endsWith('\n')) replaced = replaced + '\n\n';
       }
@@ -126,9 +181,16 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
 }
 
 /**
- * Check whether a rule applies to a given floor (User vs AI scope).
+ * Check whether a rule applies to a given floor (User = placement 1, AI = placement 2).
  */
 export function doesRuleMatchScope(rule, isUserFloor) {
+  if (!rule) return false;
+  if (Array.isArray(rule.placement) && rule.placement.length > 0) {
+    const hasUser = rule.placement.includes(1);
+    const hasAi = rule.placement.includes(2);
+    if (!hasUser && !hasAi) return false;
+    return isUserFloor ? hasUser : hasAi;
+  }
   const scope = rule.scope || 'all';
   if (scope === 'all') return true;
   if (scope === 'user' && isUserFloor) return true;
@@ -138,6 +200,8 @@ export function doesRuleMatchScope(rule, isUserFloor) {
 
 /**
  * Run an ordered list of regex rules filtered by mode ('surface' | 'direct').
+ * Hard-skips promptOnly rules (`promptOnly === true && markdownOnly !== true`) during rendering
+ * and never applies SillyTavern minDepth/maxDepth cutoffs so all archived floors render cleanly.
  */
 export function applyRegexPipeline(rawText, rules, { mode = 'surface', isUser = false, macroCtx = {} } = {}) {
   let output = rawText ?? '';
@@ -145,6 +209,7 @@ export function applyRegexPipeline(rawText, rules, { mode = 'surface', isUser = 
 
   for (const rule of rules) {
     if (!rule || !rule.enabled) continue;
+    if (isPromptOnlyRule(rule)) continue;
     if ((rule.mode || 'surface') !== mode) continue;
     if (!doesRuleMatchScope(rule, isUser)) continue;
     output = runSingleRegexRule(output, rule, macroCtx);
@@ -154,6 +219,7 @@ export function applyRegexPipeline(rawText, rules, { mode = 'surface', isUser = 
 
 /**
  * Convert SillyTavern exported regex JSON (single object or array) into ST Vault rule objects.
+ * Preserves promptOnly, markdownOnly, and placement; defaults promptOnly rules to disabled on import.
  */
 export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
   const rawList = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
@@ -165,25 +231,34 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
 
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
-    const findRegex = item.findRegex ?? item.pattern ?? '';
+    const findRegex = item.findRegex ?? item.find_regex ?? item.pattern ?? '';
     if (!findRegex) continue;
 
+    const promptOnly = Boolean(item.promptOnly ?? item.prompt_only);
+    const markdownOnly = Boolean(item.markdownOnly ?? item.markdown_only);
+
     // SillyTavern placement: 1 = User Input, 2 = AI Output
+    const rawPlacement = Array.isArray(item.placement)
+      ? item.placement.map(Number).filter(Number.isFinite)
+      : null;
+
     let scope = item.scope || 'all';
-    if (!item.scope && Array.isArray(item.placement)) {
-      const hasUser = item.placement.includes(1);
-      const hasAi = item.placement.includes(2);
+    if (!item.scope && rawPlacement) {
+      const hasUser = rawPlacement.includes(1);
+      const hasAi = rawPlacement.includes(2);
       if (hasAi && !hasUser) scope = 'ai';
       else if (hasUser && !hasAi) scope = 'user';
       else scope = 'all';
     }
 
-    // Mode mapping: preserve explicit mode if from ST Vault, else default ST markdownOnly -> surface
+    const placement = rawPlacement && rawPlacement.length > 0
+      ? rawPlacement
+      : (scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2]);
+
+    // Mode mapping: preserve explicit mode if from ST Vault, else default to surface
     let mode = 'surface';
     if (item.mode === 'direct' || item.mode === 'surface') {
       mode = item.mode;
-    } else if (item.markdownOnly === false && item.promptOnly === false) {
-      mode = 'surface';
     }
 
     const bindType = item.bindType === 'character' || item.bindType === 'global'
@@ -198,15 +273,25 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       item.category,
     ].find(v => typeof v === 'string' && v.trim()) || '';
 
+    const isPromptOnlyOnly = promptOnly === true && markdownOnly !== true;
+    const enabled = isPromptOnlyOnly
+      ? false
+      : (item.enabled !== undefined ? Boolean(item.enabled) : !Boolean(item.disabled));
+
     converted.push({
       id: item.id || ('rx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)),
-      name: item.name || item.scriptName || '未命名酒馆正则',
+      name: item.name || item.scriptName || item.script_name || '未命名酒馆正则',
       findRegex: String(findRegex),
-      replaceString: String(item.replaceString ?? ''),
-      trimStrings: Array.isArray(item.trimStrings) ? item.trimStrings : [],
+      replaceString: String(item.replaceString ?? item.replace_string ?? ''),
+      trimStrings: Array.isArray(item.trimStrings)
+        ? item.trimStrings
+        : (Array.isArray(item.trim_strings) ? item.trim_strings : []),
       mode,
       scope,
-      enabled: item.enabled !== undefined ? Boolean(item.enabled) : !Boolean(item.disabled),
+      placement,
+      promptOnly,
+      markdownOnly,
+      enabled,
       bindType,
       characterId: bindType === 'character' ? (item.characterId || defaultCharacterId) : null,
       groupId: item.groupId !== undefined ? (item.groupId || null) : defaultGroupId,
@@ -354,8 +439,9 @@ function escapeAttrValue(str) {
 
 /**
  * Extract fenced code blocks (``` / ~~~) BEFORE Track A bare HTML extraction:
- * - Qualifying frontend HTML fences (isFrontendHtml) become <!--ST_SANDBOX_CARD_N--> placeholders directly,
- *   eliminating any collision between fenced <!DOCTYPE> and Track A bare HTML extraction.
+ * - Qualifying frontend HTML fences (isFrontendHtml) become sanitizer-safe \u0000SANDBOXCARD_N\u0000
+ *   sentinels (restored to <div class="st-sandbox-placeholder" data-st-sandbox-idx="N"></div> after
+ *   sanitization & Markdown), eliminating collisions with Track A and preventing comment stripping.
  * - Non-frontend fences become <pre><code> placeholders.
  */
 function extractFencedCodeBlocks(src, codePlaceholders, sandboxCards = null) {
@@ -372,11 +458,19 @@ function extractFencedCodeBlocks(src, codePlaceholders, sandboxCards = null) {
     let lang = '';
     let codeBody = '';
 
-    // Single-line inline fence e.g. ```html <div>...</div>```
-    const inlineM = rawBlock.match(/^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]+([\s\S]*?)\1[ \t]*$/);
-    if (inlineM && !rawBlock.includes('\n')) {
-      lang = inlineM[2] || '';
-      codeBody = inlineM[3] || '';
+    // Single-line inline fence e.g. ```html <div>...</div>``` or ```html<!DOCTYPE html>...</html>```
+    if (!rawBlock.includes('\n')) {
+      const spacedM = rawBlock.match(/^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]+([\s\S]*)\1[ \t]*$/);
+      if (spacedM) {
+        lang = spacedM[2] || '';
+        codeBody = spacedM[3] || '';
+      } else {
+        const tightM = rawBlock.match(/^[ \t]*(`{3,})(?:(html|htm|xml|svg)(?=<))?([\s\S]*)\1[ \t]*$/i);
+        if (tightM) {
+          lang = tightM[2] || '';
+          codeBody = tightM[3] || '';
+        }
+      }
     } else {
       const firstNl = rawBlock.indexOf('\n');
       if (firstNl !== -1) {
@@ -405,7 +499,7 @@ function extractFencedCodeBlocks(src, codePlaceholders, sandboxCards = null) {
     if (Array.isArray(sandboxCards) && isFrontendHtml(codeBody)) {
       const cardIdx = sandboxCards.length;
       sandboxCards.push(codeBody);
-      out += `\n\n<!--ST_SANDBOX_CARD_${cardIdx}-->\n\n`;
+      out += `\n\n\u0000SANDBOXCARD_${cardIdx}\u0000\n\n`;
       cursor = fEnd;
       continue;
     }
@@ -489,7 +583,8 @@ function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
  * into `{ html, extractedStyles, trackACards }` ready for Shadow DOM injection.
  * Pipeline order:
  *   Surface Regex -> Fenced frontend card extraction -> Track A bare HTML extraction
- *   -> Markdown rendering -> (in mountShadowFloor) Track B <pre><code> fallback hijack -> Dialogue quote coloring
+ *   -> Sanitization & Markdown rendering -> Restore safe <div data-st-sandbox-idx> placeholders
+ *   -> (in mountShadowFloor) Mount real <iframe> DOM nodes & Track B hijack -> Dialogue quote coloring
  */
 export function renderFloorMarkup(processedText, macroCtx = {}) {
   let src = replaceMacros(processedText ?? '', macroCtx);
@@ -497,12 +592,12 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   const trackACards = [];
   const codePlaceholders = [];
 
-  // 1. Pre-extract fenced code blocks FIRST (matching isFrontendHtml -> <!--ST_SANDBOX_CARD_N-->,
+  // 1. Pre-extract fenced code blocks FIRST (matching isFrontendHtml -> \u0000SANDBOXCARD_N\u0000,
   //    plain code fences -> \u0000CODEBLOCK_N\u0000), preventing Track A from colliding with fenced <!DOCTYPE>
   src = extractFencedCodeBlocks(src, codePlaceholders, trackACards);
 
-  // 2. Track A (Pre-Markdown): extract remaining bare complete HTML docs & bare <script>
-  //    interactive component blocks outside fences into <!--ST_SANDBOX_CARD_N--> (continuing indices)
+  // 2. Track A (Pre-Markdown): extract remaining bare complete HTML docs, interactive <script>
+  //    blocks, and self-contained <style>+UI cards outside fences into \u0000SANDBOXCARD_N\u0000
   const { text: afterTrackA } = extractBareFrontendCards(src, trackACards);
   src = afterTrackA;
 
@@ -535,12 +630,12 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   // 7. Apply inline emphasis & dialogue quote highlighting strictly on prose
   src = formatOutsideHtmlTags(src);
 
-  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/ST_SANDBOX_CARD placeholders)
+  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/SANDBOXCARD placeholders)
   const blocks = src.trim().split(/\n{2,}/);
   const htmlBlocks = blocks.map(block => {
     const trimmed = block.trim();
     if (!trimmed) return '';
-    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK)_\d+\u0000$/.test(trimmed)) {
+    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK|SANDBOXCARD)_\d+\u0000$/.test(trimmed)) {
       return trimmed;
     }
     if (/^<!--ST_SANDBOX_CARD_\d+-->$/.test(trimmed)) {
@@ -554,9 +649,13 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
 
   let finalHtml = htmlBlocks.filter(Boolean).join('\n');
 
-  // 9. Restore protected HTML cards and code blocks verbatim
+  // 9. Restore protected HTML cards, code blocks, and safe <div> sandbox placeholders AFTER sanitization
   finalHtml = finalHtml.replace(/\u0000HTMLBLOCK_(\d+)\u0000/g, (_, idx) => htmlBlockPlaceholders[Number(idx)] || '');
   finalHtml = finalHtml.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
+  finalHtml = finalHtml.replace(
+    /\u0000SANDBOXCARD_(\d+)\u0000/g,
+    (_, idx) => `<div class="st-sandbox-placeholder" data-st-sandbox-idx="${Number(idx)}"></div>`
+  );
 
   return {
     html: finalHtml,
@@ -988,9 +1087,9 @@ export function applyDialogueQuoteColoring(hostEl, enabled = false) {
 }
 
 /**
- * Hydrate Track A placeholders (<!--ST_SANDBOX_CARD_N-->) and hijack Track B
- * post-Markdown <pre><code> blocks matching isFrontendHtml() into sandbox iframes
- * or collapsed <details> bars.
+ * Hydrate Track A placeholders (<div class="st-sandbox-placeholder" data-st-sandbox-idx="N"></div>
+ * and legacy <!--ST_SANDBOX_CARD_N--> comments) and hijack Track B post-Markdown <pre><code>
+ * blocks matching isFrontendHtml() into sandbox iframes or collapsed <details> bars.
  */
 function hydrateDualTrackSandboxCards(msgRoot, { trackACards = [], frontendCardRenderEnabled = true, cardContext = {} } = {}) {
   if (!msgRoot) return;
@@ -1002,21 +1101,32 @@ function hydrateDualTrackSandboxCards(msgRoot, { trackACards = [], frontendCardR
       : createCollapsedCardDetailsElement(rawHtml)
   );
 
-  // 1. Track A: replace <!--ST_SANDBOX_CARD_N--> comment placeholders
+  // 1. Track A: replace safe <div data-st-sandbox-idx="N"> placeholders (immune to comment stripping)
   if (Array.isArray(trackACards) && trackACards.length > 0) {
-    const commentWalker = document.createTreeWalker(msgRoot, NodeFilter.SHOW_COMMENT, null);
-    const commentNodes = [];
-    let cNode;
-    while ((cNode = commentWalker.nextNode())) {
-      const m = String(cNode.nodeValue || '').match(/^\s*ST_SANDBOX_CARD_(\d+)\s*$/);
-      if (m) {
-        commentNodes.push({ node: cNode, idx: Number(m[1]) });
-      }
+    const divPlaceholders = Array.from(msgRoot.querySelectorAll('.st-sandbox-placeholder[data-st-sandbox-idx]'));
+    for (const slot of divPlaceholders) {
+      const idx = Number(slot.getAttribute('data-st-sandbox-idx'));
+      const rawHtml = trackACards[idx];
+      if (typeof rawHtml !== 'string' || !slot.parentNode) continue;
+      slot.parentNode.replaceChild(buildReplacementNode(rawHtml), slot);
     }
-    for (const item of commentNodes) {
-      const rawHtml = trackACards[item.idx];
-      if (typeof rawHtml !== 'string' || !item.node.parentNode) continue;
-      item.node.parentNode.replaceChild(buildReplacementNode(rawHtml), item.node);
+
+    // Legacy fallback: replace any remaining <!--ST_SANDBOX_CARD_N--> comment placeholders
+    if (typeof document !== 'undefined' && typeof document.createTreeWalker === 'function') {
+      const commentWalker = document.createTreeWalker(msgRoot, NodeFilter.SHOW_COMMENT, null);
+      const commentNodes = [];
+      let cNode;
+      while ((cNode = commentWalker.nextNode())) {
+        const m = String(cNode.nodeValue || '').match(/^\s*ST_SANDBOX_CARD_(\d+)\s*$/);
+        if (m) {
+          commentNodes.push({ node: cNode, idx: Number(m[1]) });
+        }
+      }
+      for (const item of commentNodes) {
+        const rawHtml = trackACards[item.idx];
+        if (typeof rawHtml !== 'string' || !item.node.parentNode) continue;
+        item.node.parentNode.replaceChild(buildReplacementNode(rawHtml), item.node);
+      }
     }
   }
 

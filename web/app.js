@@ -4,6 +4,7 @@
 
 import {
   applyRegexPipeline,
+  isPromptOnlyRule,
   normalizeImportedRegexRules,
   renderFloorMarkup,
   mountShadowFloor,
@@ -2203,9 +2204,9 @@ function renderReader() {
 
   const allRules = getRunnableRulesForArchive(archive);
   const charLocalRules = getCharacterLocalRules(archive.characterId);
-  const activeSurfaceCount = allRules.filter(r => r.enabled && r.mode === 'surface').length;
-  const activeDirectCount = allRules.filter(r => r.enabled && r.mode === 'direct').length;
-  const activeCharLocalCount = charLocalRules.filter(r => r.enabled && isRuleGroupEnabled(state, r)).length;
+  const activeSurfaceCount = allRules.filter(r => r.enabled && r.mode === 'surface' && !isPromptOnlyRule(r)).length;
+  const activeDirectCount = allRules.filter(r => r.enabled && r.mode === 'direct' && !isPromptOnlyRule(r)).length;
+  const activeCharLocalCount = charLocalRules.filter(r => r.enabled && !isPromptOnlyRule(r) && isRuleGroupEnabled(state, r)).length;
 
   $('reader-pipeline-badges').innerHTML = `
     <span class="badge ${state.settings.surfaceEnabled ? 'badge-surface' : ''}">
@@ -2459,6 +2460,10 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
     </div>
   ` : '';
 
+  const promptOnlyBadge = isPromptOnlyRule(r)
+    ? `<span class="badge badge-prompt-only" title="酒馆仅提示词（promptOnly）规则，离线阅读渲染时自动硬跳过">仅提示词·阅读跳过</span>`
+    : '';
+
   return `
     <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
       <div class="quick-rx-top">
@@ -2467,6 +2472,7 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
             <span class="rule-name">${escapeHtml(r.name)}</span>
             <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
             <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
+            ${promptOnlyBadge}
           </div>
           <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
         </div>
@@ -2683,6 +2689,7 @@ function openQuickActiveRegexModal(editingRuleId = null) {
       rule.name = $('qrx-name').value.trim() || rule.name;
       rule.mode = $('qrx-mode').value;
       rule.scope = $('qrx-scope').value;
+      rule.placement = rule.scope === 'user' ? [1] : rule.scope === 'ai' ? [2] : [1, 2];
       rule.findRegex = findVal;
       rule.replaceString = $('qrx-replace').value;
       await saveVaultState(state);
@@ -3312,6 +3319,9 @@ function renderRuleItemHtml(r, scopeLabel) {
   const isSurface = r.mode !== 'direct';
   const modeText = isSurface ? '表面处理 ⇄' : '直接处理 ⇄';
   const scopeText = scopeLabel[r.scope] || '全部楼层';
+  const promptOnlyBadge = isPromptOnlyRule(r)
+    ? `<span class="badge badge-prompt-only" title="酒馆仅提示词（promptOnly）规则，离线阅读渲染时自动硬跳过">仅提示词·阅读跳过</span>`
+    : '';
   return `
     <div class="rule-item ${r.enabled ? '' : 'disabled'}" data-rule-id="${escapeHtml(r.id)}">
       <div class="rule-row-top">
@@ -3340,6 +3350,7 @@ function renderRuleItemHtml(r, scopeLabel) {
             data-ract="cycle-scope"
             title="点击切换生效楼层范围"
           >${escapeHtml(scopeText)}</button>
+          ${promptOnlyBadge}
           ${r.source === 'imported' ? `<span class="badge" style="color:var(--accent); font-size:10.5px;">导入</span>` : ''}
         </div>
         <div class="rule-tool-group">
@@ -3564,6 +3575,7 @@ function renderRegexList() {
           const names = { all: '全部楼层', ai: '仅 AI 回复', user: '仅用户' };
           const curIdx = order.indexOf(rule.scope);
           rule.scope = order[(curIdx + 1) % order.length];
+          rule.placement = rule.scope === 'user' ? [1] : rule.scope === 'ai' ? [2] : [1, 2];
           showToast(`已切换范围：${names[rule.scope]}`);
         } else if (act === 'up' || act === 'down') {
           const peers = state.regexRules
@@ -3778,6 +3790,7 @@ function openRegexEditModal(existingRule = null) {
           const characterId = bindType === 'character' ? ($('m-rx-char').value || state.characters[0]?.id || null) : null;
           const groupId = $('m-rx-group').value || null;
 
+          const scope = $('m-rx-scope').value;
           const updated = {
             id: r.id,
             name: $('m-rx-name').value.trim() || '未命名正则',
@@ -3785,7 +3798,10 @@ function openRegexEditModal(existingRule = null) {
             replaceString: $('m-rx-replace').value,
             trimStrings: $('m-rx-trim').value.split('\n').map(s => s.trim()).filter(Boolean),
             mode: $('m-rx-mode').value,
-            scope: $('m-rx-scope').value,
+            scope,
+            placement: scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2],
+            promptOnly: Boolean(r.promptOnly),
+            markdownOnly: Boolean(r.markdownOnly),
             enabled: r.enabled,
             bindType,
             characterId,
@@ -4796,7 +4812,15 @@ async function initApp() {
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
-        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const list = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.regex_scripts)
+            ? parsed.regex_scripts
+            : Array.isArray(parsed?.regexScripts)
+              ? parsed.regexScripts
+              : Array.isArray(parsed?.extensions?.regex_scripts)
+                ? parsed.extensions.regex_scripts
+                : [parsed];
         if (bindType === 'character') {
           added += mergeCharacterRegexRules(state, characterId, list);
         } else {
