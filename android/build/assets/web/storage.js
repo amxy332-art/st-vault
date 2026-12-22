@@ -13,6 +13,10 @@ const DB_NAME = 'st_vault_indexeddb';
 const STORE_NAME = 'kv_store';
 const STATE_KEY = 'vault_state_v1';
 const READER_BG_KEY = 'reader_bg_image_v1';
+const BG_IMAGES_META_KEY = 'reader_bg_images_meta_v1';
+const BG_IMAGE_DATA_PREFIX = 'reader_bg_image_data_v1:';
+const CUSTOM_FONTS_META_KEY = 'custom_fonts_meta_v1';
+const CUSTOM_FONT_DATA_PREFIX = 'custom_font_data_v1:';
 
 function genId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -72,7 +76,6 @@ function normalizeCharacter(charObj) {
   return {
     id,
     name,
-    avatar: typeof charObj?.avatar === 'string' ? charObj.avatar : '',
     note: typeof charObj?.note === 'string' ? charObj.note.trim() : '',
     pinned,
     pinnedAt,
@@ -87,16 +90,60 @@ export const DEFAULT_READER_STYLE = {
   bgColor: '',          // '' = follow theme default (warm paper / night slate-blue)
   paperTexture: true,   // subtle paper grain texture
   hasBgImage: false,    // whether a custom local background image is active
+  bgImageId: '',        // decoupled IndexedDB asset ID (never raw base64 in presets)
   bgBrightness: 100,    // 15..150 (%) — applied ONLY to independent background layer
   bgBlur: 0,            // 0..24 (px) — applied ONLY to independent background layer
   textColor: '',        // '' = follow theme ink default
   quoteColor: '',       // '' = follow theme crimson/brick default
-  fontFamily: 'serif',  // 'serif' | 'sans' | 'system'
+  dialogueColorEnabled: false, // independent Chinese quote pair coloring toggle
+  dialogueColor: '',    // '' = follow quote/theme accent when enabled
+  fontFamily: 'serif',  // 'serif' | 'sans' | 'system' | 'custom:<id>'
   fontSize: 16,         // 12..26 px
+  fontWeight: 400,      // 300..700
   lineHeight: 1.85,     // 1.4..2.4
   paraSpacing: 0.95,    // 0.3..2.0 em
   pagePaddingX: 16,     // 4..48 px
 };
+
+export function normalizeAppearancePreset(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('preset');
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 48) : '未命名搭配';
+  const baseTheme = raw.baseTheme === 'dark' ? 'dark' : 'light';
+  const rawBgImageId = typeof raw.bgImageId === 'string' ? raw.bgImageId.trim() : '';
+  const rawMode = raw.bgMode;
+  const bgMode = (rawMode === 'image' || rawMode === 'solid' || rawMode === 'paper')
+    ? rawMode
+    : (rawBgImageId ? 'image' : (raw.paperTexture === false ? 'solid' : 'paper'));
+  const rawWeight = Number(raw.fontWeight);
+  const fontWeight = Math.min(700, Math.max(300, Math.round((Number.isFinite(rawWeight) ? rawWeight : 400) / 100) * 100));
+  const rawBright = Number(raw.bgBrightness);
+  const rawBlur = Number(raw.bgBlur);
+  const rawPad = Number(raw.pagePaddingX);
+  return {
+    id,
+    name,
+    baseTheme,
+    bgMode,
+    bgColor: typeof raw.bgColor === 'string' ? raw.bgColor.trim() : '',
+    bgImageId: rawBgImageId,
+    paperTexture: typeof raw.paperTexture === 'boolean' ? raw.paperTexture : (bgMode === 'paper'),
+    bgBrightness: Math.min(150, Math.max(20, Number.isFinite(rawBright) ? rawBright : 100)),
+    bgBlur: Math.min(20, Math.max(0, Number.isFinite(rawBlur) ? rawBlur : 0)),
+    fontFamily: typeof raw.fontFamily === 'string' && raw.fontFamily.trim() ? raw.fontFamily.trim() : 'serif',
+    textColor: typeof raw.textColor === 'string' ? raw.textColor.trim() : '',
+    quoteColor: typeof raw.quoteColor === 'string' ? raw.quoteColor.trim() : '',
+    dialogueColorEnabled: Boolean(raw.dialogueColorEnabled),
+    dialogueColor: typeof raw.dialogueColor === 'string' ? raw.dialogueColor.trim() : '',
+    fontSize: Math.min(26, Math.max(12, Number(raw.fontSize) || 16)),
+    lineHeight: Math.min(2.4, Math.max(1.4, Number(raw.lineHeight) || 1.85)),
+    paraSpacing: Math.min(2.0, Math.max(0.3, Number(raw.paraSpacing) || 0.95)),
+    pagePaddingX: Math.min(48, Math.max(4, Number.isFinite(rawPad) ? rawPad : 16)),
+    fontWeight,
+    createdAt: Number(raw.createdAt) || Date.now(),
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+  };
+}
 
 function createBaseSettings() {
   return {
@@ -109,6 +156,11 @@ function createBaseSettings() {
     fallbackUserName: 'User',
     readerFontSize: 16,
     readerStyle: { ...DEFAULT_READER_STYLE },
+    appearancePresets: [],
+    activeAppearancePresetId: '',
+    defaultLightPresetId: '',
+    defaultDarkPresetId: '',
+    hideCharacterAvatars: false,
     ungroupedRegexEnabled: {}, // { [scopeKey]: boolean } — non-destructive master switch for ungrouped rules
     opsCollapsed: null, // null = auto (collapsed on mobile, expanded on desktop)
   };
@@ -128,7 +180,7 @@ function createInitialState() {
 
 /* -------------------- Character & Group CRUD Helpers -------------------- */
 
-export function ensureCharacter(state, charName, avatar = '') {
+export function ensureCharacter(state, charName) {
   const cleanName = String(charName || '').trim() || '未命名角色';
   const key = normKey(cleanName);
   let found = (state.characters || []).find(c => normKey(c.name) === key);
@@ -139,7 +191,6 @@ export function ensureCharacter(state, charName, avatar = '') {
     found = {
       id,
       name: cleanName,
-      avatar: avatar || '',
       note: '',
       pinned: false,
       pinnedAt: 0,
@@ -149,9 +200,6 @@ export function ensureCharacter(state, charName, avatar = '') {
       updatedAt: Date.now(),
     };
     state.characters.push(found);
-  } else if (avatar && !found.avatar) {
-    found.avatar = avatar;
-    found.updatedAt = Date.now();
   }
   return found;
 }
@@ -578,6 +626,13 @@ export function normalizeVaultState(raw) {
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
   settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
+  settings.appearancePresets = Array.isArray(settings.appearancePresets)
+    ? settings.appearancePresets.map(normalizeAppearancePreset).filter(Boolean)
+    : [];
+  const validPresetIds = new Set(settings.appearancePresets.map(p => p.id));
+  settings.activeAppearancePresetId = validPresetIds.has(settings.activeAppearancePresetId) ? settings.activeAppearancePresetId : '';
+  settings.defaultLightPresetId = validPresetIds.has(settings.defaultLightPresetId) ? settings.defaultLightPresetId : '';
+  settings.defaultDarkPresetId = validPresetIds.has(settings.defaultDarkPresetId) ? settings.defaultDarkPresetId : '';
   settings.ungroupedRegexEnabled = (settings.ungroupedRegexEnabled && typeof settings.ungroupedRegexEnabled === 'object')
     ? { ...settings.ungroupedRegexEnabled }
     : {};
@@ -736,6 +791,173 @@ export async function saveReaderBgImage(state, dataUrl) {
   } catch (e) {
     console.warn('[ST Vault] IndexedDB saveReaderBgImage error:', e);
   }
+}
+
+export async function listBgImageAssets() {
+  try {
+    const db = await openIdb();
+    const list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(BG_IMAGES_META_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (Array.isArray(list)) {
+      return list.filter(item => item && typeof item.id === 'string');
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB listBgImageAssets error:', e);
+  }
+  return [];
+}
+
+export async function saveBgImageAsset(dataUrl, existingId = '') {
+  const clean = typeof dataUrl === 'string' && dataUrl.startsWith('data:image/') ? dataUrl : '';
+  if (!clean) return '';
+  const id = existingId && typeof existingId === 'string' ? existingId : genId('bg');
+  const meta = { id, size: clean.length, createdAt: Date.now() };
+  try {
+    const db = await openIdb();
+    const currentList = await listBgImageAssets();
+    const nextList = [...currentList.filter(x => x.id !== id), meta];
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(clean, BG_IMAGE_DATA_PREFIX + id);
+      store.put(nextList, BG_IMAGES_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return id;
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB saveBgImageAsset error:', e);
+    return '';
+  }
+}
+
+export async function loadBgImageAsset(id) {
+  if (!id || typeof id !== 'string') return '';
+  try {
+    const db = await openIdb();
+    const saved = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(BG_IMAGE_DATA_PREFIX + id);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (typeof saved === 'string' && saved.startsWith('data:image/')) {
+      return saved;
+    }
+    if (id === 'bg_legacy') {
+      return await loadReaderBgImage('');
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB loadBgImageAsset error:', e);
+  }
+  return '';
+}
+
+export async function deleteBgImageAsset(id) {
+  if (!id || typeof id !== 'string') return [];
+  try {
+    const db = await openIdb();
+    const currentList = await listBgImageAssets();
+    const nextList = currentList.filter(item => item.id !== id);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(BG_IMAGE_DATA_PREFIX + id);
+      store.put(nextList, BG_IMAGES_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return nextList;
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB deleteBgImageAsset error:', e);
+    return [];
+  }
+}
+
+export async function listCustomFonts() {
+  try {
+    const db = await openIdb();
+    const list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(CUSTOM_FONTS_META_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (Array.isArray(list)) {
+      return list.filter(item => item && typeof item.id === 'string' && typeof item.name === 'string');
+    }
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB listCustomFonts error:', e);
+  }
+  return [];
+}
+
+export async function saveCustomFont({ name, format = '', mime = '', buffer }) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) {
+    throw new Error('字体文件内容为空或无效');
+  }
+  const cleanName = String(name || '自定义字体').trim().slice(0, 64) || '自定义字体';
+  const id = genId('font');
+  const meta = {
+    id,
+    name: cleanName,
+    format: String(format || '').toLowerCase(),
+    mime: String(mime || 'font/ttf'),
+    size: buffer.byteLength,
+    createdAt: Date.now(),
+  };
+
+  const db = await openIdb();
+  const currentList = await listCustomFonts();
+  const nextList = [...currentList, meta];
+
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.put(buffer, CUSTOM_FONT_DATA_PREFIX + id);
+    store.put(nextList, CUSTOM_FONTS_META_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('保存字体到 IndexedDB 失败'));
+  });
+  return meta;
+}
+
+export async function loadCustomFontBuffer(id) {
+  if (!id) return null;
+  try {
+    const db = await openIdb();
+    const data = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(CUSTOM_FONT_DATA_PREFIX + id);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (data instanceof ArrayBuffer) return data;
+    if (data instanceof Blob) return await data.arrayBuffer();
+  } catch (e) {
+    console.warn('[ST Vault] IndexedDB loadCustomFontBuffer error:', e);
+  }
+  return null;
+}
+
+export async function deleteCustomFont(id) {
+  if (!id) return [];
+  const db = await openIdb();
+  const currentList = await listCustomFonts();
+  const nextList = currentList.filter(item => item.id !== id);
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.delete(CUSTOM_FONT_DATA_PREFIX + id);
+    store.put(nextList, CUSTOM_FONTS_META_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('删除字体失败'));
+  });
+  return nextList;
 }
 
 export async function loadVaultState() {
@@ -1170,6 +1392,19 @@ export function mergeVaultStates(current, incomingRaw) {
       }
     }
     merged.archives = Array.from(archMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  // 6. Merge lightweight Appearance Presets (reference IDs only, no binaries)
+  const presetMap = new Map((merged.settings?.appearancePresets || []).map(p => [p.id, p]));
+  for (const incPreset of (incoming.settings?.appearancePresets || [])) {
+    presetMap.set(incPreset.id, incPreset);
+  }
+  merged.settings.appearancePresets = Array.from(presetMap.values());
+  if (!merged.settings.defaultLightPresetId && incoming.settings?.defaultLightPresetId) {
+    merged.settings.defaultLightPresetId = incoming.settings.defaultLightPresetId;
+  }
+  if (!merged.settings.defaultDarkPresetId && incoming.settings?.defaultDarkPresetId) {
+    merged.settings.defaultDarkPresetId = incoming.settings.defaultDarkPresetId;
   }
 
   return normalizeVaultState(merged);

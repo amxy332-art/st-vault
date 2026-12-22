@@ -536,6 +536,7 @@ const BASE_SHADOW_RESET = `
   color: var(--reader-text-color, var(--text-primary, #d6dce4));
   font-family: var(--reader-font-family, "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", Georgia, serif);
   font-size: var(--reader-font-size, 16px);
+  font-weight: var(--reader-font-weight, 400);
   line-height: var(--reader-line-height, 1.85);
   word-break: break-word;
 }
@@ -568,6 +569,9 @@ const BASE_SHADOW_RESET = `
   border-left: 3px solid var(--reader-quote-color, var(--accent, #b5544b));
   background: rgba(128, 128, 128, 0.08);
   border-radius: 0 6px 6px 0;
+}
+span.sv-dialogue-quote {
+  color: var(--reader-dialogue-color, inherit);
 }
 mark.st-search-mark {
   background: rgba(215, 152, 72, 0.34);
@@ -633,10 +637,120 @@ export function highlightShadowMatches(hostEl, query) {
   return marks;
 }
 
+const DIALOGUE_SKIP_TAGS = new Set([
+  'SCRIPT', 'STYLE', 'CODE', 'PRE', 'BUTTON', 'TEXTAREA', 'INPUT',
+  'SELECT', 'OPTION', 'NOSCRIPT', 'SVG', 'MATH', 'IFRAME', 'OBJECT', 'EMBED',
+]);
+const DIALOGUE_CARD_CLASS_RE = /(?:^|\s)(?:st-card|custom-card|html-card|status-card|interactive-card|card-container|st-status)(?:\s|$)/i;
+const CHINESE_QUOTE_PAIR_RE = /“[^”\r\n]*”|「[^」\r\n]*」|『[^』\r\n]*』/g;
+
+function shouldSkipDialogueAncestor(el, boundary) {
+  let cur = el;
+  while (cur && cur !== boundary) {
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      if (DIALOGUE_SKIP_TAGS.has(cur.tagName)) return true;
+      if (cur.shadowRoot) return true;
+      if (cur.classList && cur.classList.contains('sv-dialogue-quote')) return true;
+      if (
+        cur.hasAttribute('data-st-card') ||
+        cur.hasAttribute('data-custom-card') ||
+        cur.hasAttribute('data-html-card')
+      ) {
+        return true;
+      }
+      if (typeof cur.className === 'string' && DIALOGUE_CARD_CLASS_RE.test(cur.className)) {
+        return true;
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+/**
+ * Safely wrap Chinese dialogue quote pairs (“...”, 「...」, 『...』) inside pure prose TextNodes.
+ * Never mutates raw HTML strings or touches ASCII double quotes ("), scripts, styles, code,
+ * buttons, Shadow DOM hosts, or custom HTML card containers.
+ */
+export function applyDialogueQuoteColoring(hostEl, enabled = false) {
+  if (!hostEl || !hostEl.shadowRoot) return 0;
+  const root = hostEl.shadowRoot.querySelector('.st-msg');
+  if (!root) return 0;
+
+  // Unwrap previously wrapped spans first to stay idempotent and allow instant off/toggle.
+  const existing = root.querySelectorAll('span.sv-dialogue-quote');
+  if (existing.length > 0) {
+    const parentsToNormalize = new Set();
+    for (const span of existing) {
+      const parent = span.parentNode;
+      if (!parent) continue;
+      while (span.firstChild) {
+        parent.insertBefore(span.firstChild, span);
+      }
+      parent.removeChild(span);
+      parentsToNormalize.add(parent);
+    }
+    for (const p of parentsToNormalize) {
+      try { p.normalize(); } catch (_) {}
+    }
+  }
+
+  if (!enabled) return 0;
+
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const text = node.nodeValue || '';
+      if (!text || (!text.includes('“') && !text.includes('「') && !text.includes('『'))) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (shouldSkipDialogueAncestor(node.parentNode, root)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+
+  const textNodes = [];
+  let current;
+  while ((current = walker.nextNode())) {
+    textNodes.push(current);
+  }
+
+  let wrappedCount = 0;
+  for (const tNode of textNodes) {
+    const text = tNode.nodeValue || '';
+    CHINESE_QUOTE_PAIR_RE.lastIndex = 0;
+    let match = CHINESE_QUOTE_PAIR_RE.exec(text);
+    if (!match) continue;
+
+    const frag = document.createDocumentFragment();
+    let cursor = 0;
+    while (match) {
+      if (match.index > cursor) {
+        frag.appendChild(document.createTextNode(text.slice(cursor, match.index)));
+      }
+      const span = document.createElement('span');
+      span.className = 'sv-dialogue-quote';
+      span.textContent = match[0];
+      frag.appendChild(span);
+      wrappedCount++;
+      cursor = match.index + match[0].length;
+      match = CHINESE_QUOTE_PAIR_RE.exec(text);
+    }
+    if (cursor < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(cursor)));
+    }
+    if (tNode.parentNode) {
+      tNode.parentNode.replaceChild(frag, tNode);
+    }
+  }
+  return wrappedCount;
+}
+
 /**
  * Mount rendered floor HTML + layered CSS safely inside an isolated ShadowRoot.
  */
-export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss = '', archiveCss = '', highlightQuery = '' }) {
+export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss = '', archiveCss = '', highlightQuery = '', dialogueColorEnabled = false }) {
   if (!hostEl) return [];
   const shadow = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
 
@@ -661,5 +775,8 @@ export function mountShadowFloor(hostEl, { html, extractedStyles = '', globalCss
     ${adaptedExtracted.css ? `<style>${adaptedExtracted.css}</style>` : ''}
     <div class="st-msg">${html}</div>
   `;
+  if (dialogueColorEnabled) {
+    applyDialogueQuoteColoring(hostEl, true);
+  }
   return highlightQuery ? highlightShadowMatches(hostEl, highlightQuery) : [];
 }
