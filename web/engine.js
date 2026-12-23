@@ -71,20 +71,21 @@ export function escapeRegExp(str) {
 
 /**
  * Parse a SillyTavern findRegex string such as "/<wa_sky\\s+time=\"(.*?)\">[\\s\\S]*?<\\/wa_sky>/is",
- * "/<cen_postal>([\\s\\S]*?)<\\/cen_postal>/i", or a plain literal tag like "<StatusPlaceHolderImpl/>"
- * into a compiled RegExp.
- * - Strictly parses `/pattern/flags` ONLY when `findRegex` matches `/^\/([\s\S]+)\/([gimsuy]*)$/`.
- * - When not starting with `/` (e.g. `<StatusPlaceHolderImpl/>`), never splits on internal `/>`;
- *   escapes literally via `escapeRegExp` with global + case-insensitive flags.
+ * "/<cen_postal>([\\s\\S]*?)<\\/cen_postal>/i", a non-slash regex like "<top>([\\s\\S]*?)<\\/top>",
+ * or a plain literal tag like "<StatusPlaceHolderImpl/>" into a compiled RegExp.
+ * - Strictly parses `/pattern/flags` ONLY when `findRegex` matches `/^\/([\s\S]+)\/([dgimsuvy]*)$/`.
+ * - When not starting with `/` (e.g. `<StatusPlaceHolderImpl/>` or `<rg>([\s\S]*?)</rg>`),
+ *   never splits on internal `/`; compiles via `new RegExp(trimmed, flags)` (falling back to
+ *   `escapeRegExp(trimmed)` if `new RegExp` throws a SyntaxError).
  */
-export function compileStRegex(patternInput, defaultFlags = 'gi', macroCtx = null) {
+export function compileStRegex(patternInput, defaultFlags = 'gim', macroCtx = null) {
   if (!patternInput || typeof patternInput !== 'string') return null;
   const raw = macroCtx ? replaceMacros(patternInput, macroCtx) : patternInput;
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
   // Match /pattern/flags syntax strictly when delimited by leading and trailing `/`
-  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
   try {
     if (slashMatch) {
       const body = unescapeRegexSlashes(slashMatch[1]);
@@ -96,8 +97,9 @@ export function compileStRegex(patternInput, defaultFlags = 'gi', macroCtx = nul
       return new RegExp(body, flags);
     }
 
-    // Non-slash plain text (such as `<StatusPlaceHolderImpl/>`): escape literally with g + i
-    const defaultSet = new Set(String(defaultFlags || 'gi').split('').filter(Boolean));
+    // Non-slash pattern (e.g. `<StatusPlaceHolderImpl/>` or `<top>([\s\S]*?)</top>`):
+    // never split on internal `/`; compile as RegExp with g+i+m and fall back to literal escape on SyntaxError.
+    const defaultSet = new Set(String(defaultFlags || 'gim').split('').filter(Boolean));
     if (!defaultSet.has('g') && !defaultSet.has('y')) {
       defaultSet.add('g');
     }
@@ -105,7 +107,11 @@ export function compileStRegex(patternInput, defaultFlags = 'gi', macroCtx = nul
       defaultSet.add('i');
     }
     const flags = Array.from(defaultSet).join('');
-    return new RegExp(escapeRegExp(trimmed), flags);
+    try {
+      return new RegExp(trimmed, flags);
+    } catch (_) {
+      return new RegExp(escapeRegExp(trimmed), flags);
+    }
   } catch (err) {
     console.warn('[ST Vault] Invalid regex skipped:', patternInput, err);
     return null;
@@ -121,7 +127,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
   if (isSurfaceRule && isPromptOnlyRule(rule)) return text;
 
   const sourceText = isSurfaceRule ? String(text).replace(/\r\n?/g, '\n') : String(text);
-  const regex = compileStRegex(rule.findRegex, rule.flags || 'gi', macroCtx);
+  const regex = compileStRegex(rule.findRegex, rule.flags || 'gim', macroCtx);
   if (!regex) return sourceText;
 
   const replaceTemplate = replaceMacros(rule.replaceString ?? '', macroCtx);
@@ -190,14 +196,21 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
 
 /**
  * Check whether a rule applies to a given floor (User = placement 1, AI = placement 2).
+ * Accepts both numeric (1, 2) and string ('1', '2') placement values; falls back to
+ * `rule.scope` when `placement` is missing or empty.
  */
 export function doesRuleMatchScope(rule, isUserFloor) {
   if (!rule) return false;
   if (Array.isArray(rule.placement) && rule.placement.length > 0) {
-    const hasUser = rule.placement.includes(1);
-    const hasAi = rule.placement.includes(2);
-    if (!hasUser && !hasAi) return false;
-    return isUserFloor ? hasUser : hasAi;
+    const numericPlacement = rule.placement
+      .map(p => Number(p))
+      .filter(n => Number.isFinite(n));
+    if (numericPlacement.length > 0) {
+      const hasUser = numericPlacement.includes(1);
+      const hasAi = numericPlacement.includes(2);
+      if (!hasUser && !hasAi) return false;
+      return isUserFloor ? hasUser : hasAi;
+    }
   }
   const scope = rule.scope || 'all';
   if (scope === 'all') return true;
@@ -359,6 +372,24 @@ const BLOCK_HTML_TAG_NAMES = new Set([
   'ul', 'ol', 'dl', 'pre', 'svg', 'center', 'blockquote', 'iframe',
 ]);
 
+function findHtmlTagOpenEnd(src, start) {
+  let i = start + 1;
+  const len = src.length;
+  let quote = '';
+  while (i < len) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 function extractBalancedHtmlBlocks(src) {
   const placeholders = [];
   let out = '';
@@ -378,43 +409,64 @@ function extractBalancedHtmlBlocks(src) {
       i = lt;
     }
 
-    // Check if this is an opening block-level HTML tag
-    const openMatch = src.slice(i).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])[^>]*>/);
-    if (!openMatch) {
+    // Check if this is an opening block-level HTML tag (quote-aware)
+    const nameMatch = src.slice(i, i + 40).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/);
+    const openEnd = nameMatch ? findHtmlTagOpenEnd(src, i) : -1;
+    if (!nameMatch || openEnd === -1) {
       out += '<';
       i += 1;
       continue;
     }
 
-    const tagName = openMatch[1].toLowerCase();
-    const isSelfClosing = openMatch[0].endsWith('/>');
+    const openTag = src.slice(i, openEnd);
+    const tagName = nameMatch[1].toLowerCase();
+    const isSelfClosing = openTag.endsWith('/>');
     if (!BLOCK_HTML_TAG_NAMES.has(tagName) || isSelfClosing) {
-      out += openMatch[0];
-      i += openMatch[0].length;
+      out += openTag;
+      i = openEnd;
       continue;
     }
 
-    // Scan forward balancing nested occurrences of the same tagName
+    // Scan forward balancing nested occurrences of the same tagName (quote-aware)
     let depth = 1;
-    let cursor = i + openMatch[0].length;
-    const tagRe = new RegExp(`<(\\/)?${tagName}(?=[\\s/>])[^>]*>`, 'gi');
-    tagRe.lastIndex = cursor;
-
+    let cursor = openEnd;
     let endPos = -1;
-    let m;
-    while ((m = tagRe.exec(src)) !== null) {
-      const fullTag = m[0];
-      const isClosing = Boolean(m[1]);
-      const selfClosed = !isClosing && fullTag.endsWith('/>');
-      if (isClosing) {
+    const closeRe = new RegExp(`^<\\/${tagName}\\s*>`, 'i');
+    const nestedOpenRe = new RegExp(`^<${tagName}(?=[\\s/>])`, 'i');
+
+    while (cursor < len) {
+      const nextLt = src.indexOf('<', cursor);
+      if (nextLt === -1) break;
+
+      if (src.startsWith('<!--', nextLt)) {
+        const cEnd = src.indexOf('-->', nextLt + 4);
+        cursor = cEnd === -1 ? len : cEnd + 3;
+        continue;
+      }
+
+      const closeM = src.slice(nextLt, nextLt + tagName.length + 12).match(closeRe);
+      if (closeM) {
         depth -= 1;
         if (depth === 0) {
-          endPos = tagRe.lastIndex;
+          endPos = nextLt + closeM[0].length;
           break;
         }
-      } else if (!selfClosed) {
-        depth += 1;
+        cursor = nextLt + closeM[0].length;
+        continue;
       }
+
+      if (nestedOpenRe.test(src.slice(nextLt, nextLt + tagName.length + 3))) {
+        const nestedEnd = findHtmlTagOpenEnd(src, nextLt);
+        if (nestedEnd !== -1) {
+          if (src[nestedEnd - 2] !== '/') {
+            depth += 1;
+          }
+          cursor = nestedEnd;
+          continue;
+        }
+      }
+
+      cursor = nextLt + 1;
     }
 
     if (endPos !== -1) {
@@ -425,8 +477,8 @@ function extractBalancedHtmlBlocks(src) {
       i = endPos;
     } else {
       // Unclosed tag fallback: emit opening tag and continue safely
-      out += openMatch[0];
-      i += openMatch[0].length;
+      out += openTag;
+      i = openEnd;
     }
   }
 

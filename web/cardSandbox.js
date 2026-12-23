@@ -1868,8 +1868,15 @@ export function buildHeightMeasureScript(cardId) {
   document.addEventListener('load', scheduleUpdate, true);
   document.addEventListener('transitionend', scheduleUpdate, true);
   document.addEventListener('animationend', scheduleUpdate, true);
-  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
-    document.fonts.ready.then(scheduleUpdate);
+  if (document.fonts) {
+    if (document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(scheduleUpdate);
+    }
+    if (typeof document.fonts.addEventListener === 'function') {
+      try {
+        document.fonts.addEventListener('loadingdone', scheduleUpdate);
+      } catch (_) {}
+    }
   }
 
   if (document.body) {
@@ -1877,6 +1884,7 @@ export function buildHeightMeasureScript(cardId) {
   } else {
     document.addEventListener('DOMContentLoaded', attachObservers, { once: true });
   }
+  setTimeout(scheduleUpdate, 120);
 })();
 <` + `/script>`;
 }
@@ -1884,6 +1892,44 @@ export function buildHeightMeasureScript(cardId) {
 /* ==========================================================================
    createSrcContent: Assemble Complete Sandboxed srcdoc HTML
    ========================================================================== */
+
+/**
+ * Hoist external `@import url('https://...')` rules out of card `<style>` blocks
+ * into non-blocking `<link rel="stylesheet" media="print" onload="this.media='all'">`
+ * tags so slow/blocked external webfont CDNs (e.g. Google Fonts in offline WebView)
+ * NEVER block first paint, local CSS rules, or initial height measurement.
+ */
+function hoistExternalCssImportsToNonBlockingLinks(html) {
+  if (!html || typeof html !== 'string' || !/@import\b/i.test(html)) {
+    return { html, asyncLinksHtml: '' };
+  }
+  const seenUrls = new Set();
+  const linkTags = [];
+
+  const escapeHref = (u) => String(u).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const rewritten = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_, open, cssBody, close) => {
+    const cleanedBody = cssBody.replace(
+      /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s'"]+))\s*\)|"([^"]+)"|'([^']+)')\s*;/gi,
+      (fullMatch, u1, u2, u3, u4, u5) => {
+        const rawUrl = (u1 || u2 || u3 || u4 || u5 || '').trim();
+        if (!/^(?:https?:)?\/\//i.test(rawUrl)) {
+          return fullMatch;
+        }
+        if (!seenUrls.has(rawUrl)) {
+          seenUrls.add(rawUrl);
+          linkTags.push(`<link rel="stylesheet" href="${escapeHref(rawUrl)}" media="print" onload="this.media='all'">`);
+        }
+        return '';
+      }
+    );
+    return `${open}${cleanedBody}${close}`;
+  });
+
+  return {
+    html: rewritten,
+    asyncLinksHtml: linkTags.join('\n'),
+  };
+}
 
 function findClosingTagStartSafe(doc, tagName, openMatch) {
   if (!openMatch) return -1;
@@ -1902,9 +1948,11 @@ export function createSrcContent(rawHtml, options = {}) {
     Math.round(Number(options.viewportHeight) || (typeof window !== 'undefined' ? window.innerHeight : 800) || 800)
   );
 
-  // Step 1: Strip optional UTF-8 BOM and rewrite vh units across all 4 categories
+  // Step 1: Strip optional UTF-8 BOM, rewrite vh units across all 4 categories,
+  // and convert blocking external @import font stylesheets into non-blocking <link> tags.
   const cleanRaw = String(rawHtml || '').replace(/^\uFEFF/, '');
-  const processed = replaceVhInContent(cleanRaw);
+  const vhProcessed = replaceVhInContent(cleanRaw);
+  const { html: processed, asyncLinksHtml } = hoistExternalCssImportsToNonBlockingLinks(vhProcessed);
 
   const baseResetStyle = `<style data-st-vault="base-reset">:root{--TH-viewport-height:${viewportHeight}px;}*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}html,body{margin:0!important;padding:0;width:100%;overflow:hidden!important;max-width:100%!important;background:transparent;-webkit-tap-highlight-color:transparent;}body :where(:not(summary):not(button):not(a):not(input):not(textarea):not(select)){-webkit-touch-callout:none;}</style>`;
   const antiCollapseStyle = `<style data-st-vault="anti-collapse">html{height:auto!important;min-height:0!important;}body{display:flow-root!important;width:100%!important;height:auto!important;min-height:0!important;}</style>`;
@@ -1928,8 +1976,8 @@ export function createSrcContent(rawHtml, options = {}) {
   const hasReferrer = /<meta\b[^>]*name\s*=\s*["']?referrer["']?/i.test(processed);
   const metaTags = `${hasCharset ? '' : '<meta charset="UTF-8">'}${hasViewport ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1.0">'}${hasReferrer ? '' : '<meta name="referrer" content="no-referrer">'}`;
 
-  // Order inside <head> top: meta (incl. no-referrer) -> offline shims (before card scripts) -> base reset (before card styles)
-  const headPrefix = `${metaTags}\n${offlineShim}\n${baseResetStyle}\n`;
+  // Order inside <head> top: meta (incl. no-referrer) -> offline shims (before card scripts) -> non-blocking font links -> base reset (before card styles)
+  const headPrefix = `${metaTags}\n${offlineShim}\n${asyncLinksHtml ? asyncLinksHtml + '\n' : ''}${baseResetStyle}\n`;
   const bodySuffix = `\n${antiCollapseStyle}\n${heightScript}\n`;
 
   const startsAsDoc = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\b|<html(?=[\s>])|<head(?=[\s>])|<body(?=[\s>]))/i.test(processed);
