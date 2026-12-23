@@ -135,6 +135,12 @@
                 <button class="btn btn-sm btn-toggle on" id="btn-toggle-frontend-cards" type="button" title="开关前端交互卡片沙盒渲染（关闭后折叠为轻量代码条）">
                   前端卡片渲染: 开
                 </button>
+                <button class="btn btn-sm btn-toggle on" id="btn-toggle-cot-fold" type="button" title="自动识别并折叠收纳思维链（支持自定义包裹与正则规则）">
+                  自动收纳思维链: 开
+                </button>
+                <button class="btn btn-sm" id="btn-manage-cot-rules" type="button" title="管理思维链识别规则库（首尾包裹 / 正则 / Prefill）">
+                  管理识别规则
+                </button>
                 <button class="btn btn-sm" id="btn-font-smaller" type="button" title="调小阅读字号">A-</button>
                 <span id="reader-font-readout" style="font-size:12px; color:var(--text-muted); min-width:32px; text-align:center;">15px</span>
                 <button class="btn btn-sm" id="btn-font-larger" type="button" title="调大阅读字号">A+</button>
@@ -210,6 +216,7 @@
                   </p>
                 </div>
                 <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <button class="btn btn-sm" id="btn-regex-manage-cot-rules" type="button">思维链识别规则</button>
                   <button class="btn btn-sm" id="btn-new-regex-group" type="button">+ 新建正则分组</button>
                   <button class="btn btn-sm" id="btn-import-st-regex" type="button">导入酒馆正则 JSON</button>
                   <button class="btn btn-sm" id="btn-export-regex" type="button">导出当前正则</button>
@@ -370,12 +377,12 @@
                 <div>
                   <h2>情况 A：本机酒馆一键直传接收端</h2>
                   <p class="section-desc">
-                    配合同机运行的酒馆（如 Termux <code>127.0.0.1:8000</code>）与配套酒馆扩展使用。仅在开启开关且软件打开时监听本机 <code>127.0.0.1:9527</code>，平时零后台耗电，绕过手机剪贴板字数上限。
+                    配合同机运行的酒馆（如 Termux <code>127.0.0.1:8000</code>）与配套酒馆扩展使用。默认在软件启动时自动监听本机 <code>127.0.0.1:9527</code>（仅软件前台运行时生效，绕过手机剪贴板字数上限）；如需停用，可随时点击右侧按钮手动关闭。
                   </p>
                 </div>
                 <div style="display:flex; gap:8px; align-items:center;">
-                  <span class="badge" id="receiver-status-badge">未开启</span>
-                  <button class="btn btn-primary" id="btn-toggle-receiver" type="button">开启本地接收</button>
+                  <span class="badge badge-surface" id="receiver-status-badge">监听中 127.0.0.1:9527</span>
+                  <button class="btn btn-primary" id="btn-toggle-receiver" type="button">关闭本地接收</button>
                 </div>
               </div>
 

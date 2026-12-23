@@ -10,6 +10,7 @@ import {
   mountShadowFloor,
   applyDialogueQuoteColoring,
   extractCleanFloorText,
+  validateCotRegexInput,
 } from './engine.js';
 import {
   ensureCardSandboxBridge,
@@ -20,6 +21,9 @@ import {
   DEFAULT_GROUP_NAME,
   DEFAULT_READER_STYLE,
   normalizeAppearancePreset,
+  createDefaultCotRules,
+  normalizeCotRules,
+  resolveNativeFloorReasoning,
   loadVaultState,
   saveVaultState,
   saveReaderBgImage,
@@ -1916,6 +1920,7 @@ function renderArchiveList() {
 
     container.innerHTML = sortedCharacters.map(c => {
       const charArchives = state.archives.filter(a => a.characterId === c.id);
+      const totalFloors = charArchives.reduce((sum, a) => sum + (Array.isArray(a.messages) ? a.messages.length : 0), 0);
       const totalGroups = Math.max(1, (c.groups || []).length);
       const localRxCount = getCharacterLocalRules(c.id).length;
       const isPinned = Boolean(c.pinned);
@@ -1930,7 +1935,7 @@ function renderArchiveList() {
             </div>
             ${noteText ? `<div class="st-char-note" title="${escapeHtml(noteText)}">${escapeHtml(noteText)}</div>` : ''}
             <div class="st-char-stats">
-              <span>${charArchives.length} 篇记录</span>
+              <span>${charArchives.length} 篇 · 共 ${totalFloors} 楼</span>
               <span class="stat-dot">·</span>
               <span>${totalGroups} 个分组</span>
               ${localRxCount > 0 ? `<button type="button" class="char-rx-link" data-jump-char-rx="${escapeHtml(c.id)}" title="查看该角色的局部正则">正则 ${localRxCount}</button>` : ''}
@@ -2091,6 +2096,7 @@ function renderArchiveList() {
 
   container.innerHTML = orderedGroups.map(g => {
     const groupArchives = charArchives.filter(a => a.groupId === g.id);
+    const groupFloors = groupArchives.reduce((sum, a) => sum + (Array.isArray(a.messages) ? a.messages.length : 0), 0);
     const isCollapsed = collapsedArchiveGroupIds.has(g.id);
     const caret = isCollapsed ? '▸' : '▾';
 
@@ -2100,7 +2106,7 @@ function renderArchiveList() {
           <div class="group-section-title">
             <span>${caret}</span>
             <span>${escapeHtml(g.name)}</span>
-            <span style="color:var(--text-muted); font-weight:400;">(${groupArchives.length})</span>
+            <span style="color:var(--text-muted); font-weight:400;">(${groupArchives.length} 篇 · 共 ${groupFloors} 楼)</span>
           </div>
           ${!g.isDefault ? `
             <div style="display:flex; gap:2px;">
@@ -2176,6 +2182,8 @@ function renderReader() {
   const viewModeBtn = $('btn-toggle-viewmode');
   const frontendCardsBtn = $('btn-toggle-frontend-cards');
   const frontendCardsOn = state.settings.frontendCardRenderEnabled !== false;
+  const cotFoldBtn = $('btn-toggle-cot-fold');
+  const cotFoldOn = state.settings.cotFoldEnabled !== false;
 
   surfaceBtn.classList.toggle('on', state.settings.surfaceEnabled);
   surfaceBtn.textContent = `表面: ${state.settings.surfaceEnabled ? '开' : '关'}`;
@@ -2183,6 +2191,10 @@ function renderReader() {
   if (frontendCardsBtn) {
     frontendCardsBtn.classList.toggle('on', frontendCardsOn);
     frontendCardsBtn.textContent = `前端卡片渲染: ${frontendCardsOn ? '开' : '关'}`;
+  }
+  if (cotFoldBtn) {
+    cotFoldBtn.classList.toggle('on', cotFoldOn);
+    cotFoldBtn.textContent = `自动收纳思维链: ${cotFoldOn ? '开' : '关'}`;
   }
   stream.classList.toggle('novel-mode', state.settings.viewMode === 'novel');
   syncOpsDrawerUi();
@@ -2335,7 +2347,11 @@ function renderReader() {
         })
       : rawFloorText;
 
-    const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(textForRender, floorMacroCtx);
+    const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(textForRender, floorMacroCtx, {
+      cotEnabled: cotFoldOn,
+      cotRules: state.settings.cotRules || [],
+      nativeReasoning: resolveNativeFloorReasoning(floor, swipeIdx),
+    });
     const hostEl = card.querySelector('.floor-shadow-host');
     const activeFloorVars = resolveActiveFloorVariables(floor, archive.chat_variables || null);
     const marks = mountShadowFloor(hostEl, {
@@ -4042,7 +4058,10 @@ function updateSandboxPreview() {
     isUser: false,
     macroCtx,
   });
-  const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(afterRegex, macroCtx);
+  const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(afterRegex, macroCtx, {
+    cotEnabled: state.settings.cotFoldEnabled !== false,
+    cotRules: state.settings.cotRules || [],
+  });
   const defaultTheme = state.cssThemes.find(t => t.id === state.settings.defaultCssThemeId) || state.cssThemes[0];
   mountShadowFloor($('sandbox-preview-host'), {
     html,
@@ -4057,6 +4076,303 @@ function updateSandboxPreview() {
       floorIdx: 0,
     },
   });
+}
+
+/* -------------------- CoT Recognition Rules Manager -------------------- */
+function formatCotRulePreview(rule) {
+  if (!rule) return '';
+  if (rule.mode === 'regex') {
+    return rule.regex || '';
+  }
+  const s = rule.startMarker || '(楼层开头)';
+  const e = rule.endMarker || '';
+  return `${s}...${e}`;
+}
+
+function openCotRulesModal() {
+  const rules = Array.isArray(state.settings.cotRules) ? state.settings.cotRules : [];
+  const masterOn = state.settings.cotFoldEnabled !== false;
+
+  const rowsHtml = rules.length > 0
+    ? rules.map(r => {
+        const isRegex = r.mode === 'regex';
+        const preview = formatCotRulePreview(r);
+        const titleBadge = r.foldTitle ? `<span class="cot-mode-pill">标题: ${escapeHtml(r.foldTitle)}</span>` : '';
+        const prefillBadge = (!isRegex && r.allowMissingStart) ? `<span class="cot-mode-pill is-prefill">Prefill</span>` : '';
+        return `
+          <div class="cot-rule-row ${r.enabled === false ? 'is-disabled' : ''}" data-cot-row="${escapeHtml(r.id)}">
+            <div class="cot-rule-info">
+              <div class="cot-rule-title-line">
+                <span class="cot-rule-name">${escapeHtml(r.name)}</span>
+                <span class="cot-mode-pill ${isRegex ? 'is-regex' : ''}">${isRegex ? '正则' : '首尾包裹'}</span>
+                ${prefillBadge}
+                ${titleBadge}
+              </div>
+              <div class="cot-rule-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</div>
+            </div>
+            <div class="cot-rule-controls">
+              <label class="cot-switch" title="启用/停用该规则">
+                <input type="checkbox" data-cot-toggle="${escapeHtml(r.id)}" ${r.enabled !== false ? 'checked' : ''} />
+                <span class="cot-switch-track"></span>
+              </label>
+              <button type="button" class="btn btn-sm" data-cot-edit="${escapeHtml(r.id)}">编辑</button>
+              <button type="button" class="btn btn-sm" data-cot-del="${escapeHtml(r.id)}" style="color:var(--danger);">删</button>
+            </div>
+          </div>
+        `;
+      }).join('')
+    : `<div class="empty-state" style="padding:22px 10px;"><p>当前暂无思维链识别规则，可点击「+ 添加规则」或「恢复默认」。</p></div>`;
+
+  openModal({
+    title: '思维链识别规则管理',
+    bodyHtml: `
+      <div class="cot-mgr-head">
+        <label class="cot-master-toggle">
+          <span class="cot-switch">
+            <input type="checkbox" id="m-cot-master-toggle" ${masterOn ? 'checked' : ''} />
+            <span class="cot-switch-track"></span>
+          </span>
+          <span>自动收纳思维链</span>
+        </label>
+        <div class="cot-mgr-actions">
+          <button type="button" class="btn btn-sm" id="m-cot-restore-default">恢复默认</button>
+          <button type="button" class="btn btn-sm btn-primary" id="m-cot-add-rule">+ 添加规则</button>
+        </div>
+      </div>
+      <div class="cot-rule-list" id="m-cot-rule-list">
+        ${rowsHtml}
+      </div>
+    `,
+    footerButtons: [
+      { label: '完成', className: 'btn-primary', onClick: closeModal },
+    ],
+  });
+
+  const masterEl = $('m-cot-master-toggle');
+  if (masterEl) {
+    masterEl.addEventListener('change', async () => {
+      state.settings.cotFoldEnabled = masterEl.checked;
+      await saveVaultState(state);
+      renderReader();
+      updateSandboxPreview();
+      showToast(masterEl.checked ? '已开启自动收纳思维链' : '已关闭自动收纳思维链');
+    });
+  }
+
+  const addBtn = $('m-cot-add-rule');
+  if (addBtn) {
+    addBtn.addEventListener('click', () => openCotRuleEditorModal(null));
+  }
+
+  const restoreBtn = $('m-cot-restore-default');
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', async () => {
+      state.settings.cotRules = createDefaultCotRules();
+      await saveVaultState(state);
+      renderReader();
+      updateSandboxPreview();
+      openCotRulesModal();
+      showToast('已恢复默认思维链识别规则');
+    });
+  }
+
+  const listEl = $('m-cot-rule-list');
+  if (listEl) {
+    listEl.querySelectorAll('[data-cot-toggle]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        const id = chk.dataset.cotToggle;
+        const rule = (state.settings.cotRules || []).find(x => x.id === id);
+        if (!rule) return;
+        rule.enabled = chk.checked;
+        const row = listEl.querySelector(`[data-cot-row="${CSS.escape(id)}"]`);
+        if (row) row.classList.toggle('is-disabled', !chk.checked);
+        await saveVaultState(state);
+        renderReader();
+        updateSandboxPreview();
+      });
+    });
+
+    listEl.querySelectorAll('[data-cot-edit]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rule = (state.settings.cotRules || []).find(x => x.id === btn.dataset.cotEdit);
+        if (rule) openCotRuleEditorModal(rule);
+      });
+    });
+
+    listEl.querySelectorAll('[data-cot-del]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.cotDel;
+        const target = (state.settings.cotRules || []).find(x => x.id === id);
+        state.settings.cotRules = (state.settings.cotRules || []).filter(x => x.id !== id);
+        await saveVaultState(state);
+        renderReader();
+        updateSandboxPreview();
+        openCotRulesModal();
+        showToast(`已删除规则「${target?.name || id}」`);
+      });
+    });
+  }
+}
+
+function openCotRuleEditorModal(existingRule = null) {
+  const isEdit = Boolean(existingRule);
+  let activeMode = existingRule?.mode === 'regex' ? 'regex' : 'pair';
+
+  openModal({
+    title: isEdit ? '编辑思维链识别规则' : '添加思维链识别规则',
+    bodyHtml: `
+      <div class="form-group">
+        <label class="form-label" for="m-cot-name">规则名称</label>
+        <input type="text" id="m-cot-name" class="input-field" value="${escapeHtml(existingRule?.name || '')}" placeholder="例如：中文方括号思考 / 代码块 thought" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">识别模式</label>
+        <div class="cot-mode-tabs" id="m-cot-mode-tabs">
+          <button type="button" class="cot-mode-tab ${activeMode === 'pair' ? 'active' : ''}" data-cot-mode="pair">首尾包裹</button>
+          <button type="button" class="cot-mode-tab ${activeMode === 'regex' ? 'active' : ''}" data-cot-mode="regex">正则表达式</button>
+        </div>
+      </div>
+      <div id="m-cot-pair-fields" style="display:${activeMode === 'pair' ? 'block' : 'none'};">
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label" for="m-cot-start">开头标记</label>
+            <input type="text" id="m-cot-start" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(existingRule?.startMarker || '')}" placeholder="例如：【思考】 或 \`\`\`thought" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="m-cot-end">结尾标记</label>
+            <input type="text" id="m-cot-end" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(existingRule?.endMarker || '')}" placeholder="例如：【/思考】 或 \`\`\`" />
+          </div>
+        </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; margin-bottom:10px;">
+          <input type="checkbox" id="m-cot-prefill" ${existingRule?.allowMissingStart ? 'checked' : ''} />
+          <span>允许缺少开头标记 (Prefill)</span>
+        </label>
+        <div class="cot-editor-hint" style="margin-top:-6px; margin-bottom:10px;">
+          勾选后，仅当楼层首个结尾标记之前找不到开头标记时，才会从楼层开头截取至首个结尾标记。
+        </div>
+      </div>
+      <div id="m-cot-regex-fields" style="display:${activeMode === 'regex' ? 'block' : 'none'};">
+        <div class="form-group">
+          <label class="form-label" for="m-cot-regex">正则表达式</label>
+          <input type="text" id="m-cot-regex" class="input-field" style="font-family:var(--font-mono);" value="${escapeHtml(existingRule?.regex || '')}" placeholder="例如：/<my_cot[^>]*>([\\s\\S]*?)<\\/my_cot>/gi" />
+          <div class="cot-editor-hint">兼容 <code>/pattern/flags</code> 与裸正则；若包含第 1 捕获组 <code>($1)</code>，将优先提取 <code>$1</code> 作为折叠正文。</div>
+          <div class="cot-editor-error" id="m-cot-regex-error"></div>
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom:0;">
+        <label class="form-label" for="m-cot-fold-title">折叠栏标题（可选）</label>
+        <input type="text" id="m-cot-fold-title" class="input-field" value="${escapeHtml(existingRule?.foldTitle || '')}" placeholder="留空默认显示「思考过程」" />
+      </div>
+      <div class="cot-editor-error" id="m-cot-form-error"></div>
+    `,
+    footerButtons: [
+      { label: '返回', onClick: openCotRulesModal },
+      {
+        label: '保存规则',
+        className: 'btn-primary',
+        onClick: async () => {
+          const nameVal = $('m-cot-name').value.trim();
+          const foldTitleVal = $('m-cot-fold-title').value.trim();
+          const formErrEl = $('m-cot-form-error');
+          formErrEl.textContent = '';
+
+          let nextRule = null;
+          if (activeMode === 'pair') {
+            const startMarker = $('m-cot-start').value;
+            const endMarker = $('m-cot-end').value;
+            const allowMissingStart = Boolean($('m-cot-prefill').checked);
+            if (!endMarker.trim()) {
+              formErrEl.textContent = '请填写结尾标记';
+              return;
+            }
+            if (!allowMissingStart && !startMarker.trim()) {
+              formErrEl.textContent = '请填写开头标记（或勾选允许缺少开头标记）';
+              return;
+            }
+            nextRule = {
+              id: existingRule?.id || `cot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: nameVal || `${startMarker.trim() || '(开头)'}...${endMarker.trim()}`,
+              enabled: existingRule ? existingRule.enabled !== false : true,
+              mode: 'pair',
+              startMarker,
+              endMarker,
+              allowMissingStart,
+              regex: '',
+              foldTitle: foldTitleVal,
+            };
+          } else {
+            const regexStr = $('m-cot-regex').value.trim();
+            const check = validateCotRegexInput(regexStr);
+            if (!check.ok) {
+              $('m-cot-regex-error').textContent = `正则语法错误：${check.error}`;
+              return;
+            }
+            nextRule = {
+              id: existingRule?.id || `cot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: nameVal || regexStr.slice(0, 28),
+              enabled: existingRule ? existingRule.enabled !== false : true,
+              mode: 'regex',
+              startMarker: '',
+              endMarker: '',
+              allowMissingStart: false,
+              regex: regexStr,
+              foldTitle: foldTitleVal,
+            };
+          }
+
+          const list = Array.isArray(state.settings.cotRules) ? [...state.settings.cotRules] : [];
+          if (isEdit) {
+            const idx = list.findIndex(r => r.id === existingRule.id);
+            if (idx >= 0) list[idx] = nextRule;
+            else list.push(nextRule);
+          } else {
+            list.push(nextRule);
+          }
+          state.settings.cotRules = normalizeCotRules(list);
+          await saveVaultState(state);
+          renderReader();
+          updateSandboxPreview();
+          openCotRulesModal();
+          showToast(isEdit ? `已更新规则「${nextRule.name}」` : `已添加规则「${nextRule.name}」`);
+        },
+      },
+    ],
+  });
+
+  const syncModeUi = () => {
+    const pairWrap = $('m-cot-pair-fields');
+    const regexWrap = $('m-cot-regex-fields');
+    if (pairWrap) pairWrap.style.display = activeMode === 'pair' ? 'block' : 'none';
+    if (regexWrap) regexWrap.style.display = activeMode === 'regex' ? 'block' : 'none';
+    document.querySelectorAll('#m-cot-mode-tabs [data-cot-mode]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.cotMode === activeMode);
+    });
+    const formErr = $('m-cot-form-error');
+    if (formErr) formErr.textContent = '';
+  };
+
+  document.querySelectorAll('#m-cot-mode-tabs [data-cot-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeMode = btn.dataset.cotMode === 'regex' ? 'regex' : 'pair';
+      syncModeUi();
+    });
+  });
+
+  const regexInput = $('m-cot-regex');
+  const regexErr = $('m-cot-regex-error');
+  if (regexInput && regexErr) {
+    const runLiveCheck = () => {
+      const val = regexInput.value.trim();
+      if (!val) {
+        regexErr.textContent = '';
+        return;
+      }
+      const res = validateCotRegexInput(val);
+      regexErr.textContent = res.ok ? '' : `正则语法错误：${res.error}`;
+    };
+    regexInput.addEventListener('input', runLiveCheck);
+    runLiveCheck();
+  }
 }
 
 /* -------------------- CSS Studio -------------------- */
@@ -4252,7 +4568,7 @@ function updateReceiverUi() {
     btn.textContent = '关闭本地接收';
     dot.classList.add('online');
   } else {
-    badge.textContent = '未开启（零后台消耗）';
+    badge.textContent = '已手动关闭';
     badge.className = 'badge';
     btn.textContent = '开启本地接收';
     dot.classList.remove('online');
@@ -4352,10 +4668,21 @@ async function initApp() {
   syncOpsDrawerUi();
   $('sandbox-raw-input').value = SANDBOX_SAMPLE_TEXT;
 
-  // Check if Android native receiver is already running
-  if (window.AndroidBridge && typeof window.AndroidBridge.isReceiverRunning === 'function') {
-    receiverOnline = Boolean(window.AndroidBridge.isReceiverRunning());
+  // Auto-start local direct receiver by default (versioned switch localReceiverAutoStartV2)
+  const shouldAutoStartReceiver = state.settings.localReceiverAutoStartV2 !== false;
+  if (window.AndroidBridge && typeof window.AndroidBridge.startReceiver === 'function') {
+    const alreadyRunning = typeof window.AndroidBridge.isReceiverRunning === 'function'
+      && Boolean(window.AndroidBridge.isReceiverRunning());
+    if (shouldAutoStartReceiver) {
+      receiverOnline = alreadyRunning ? true : Boolean(window.AndroidBridge.startReceiver(9527));
+    } else {
+      if (alreadyRunning && typeof window.AndroidBridge.stopReceiver === 'function') {
+        window.AndroidBridge.stopReceiver();
+      }
+      receiverOnline = false;
+    }
   } else {
+    receiverOnline = shouldAutoStartReceiver;
     // In Web Preview mode, check if compiled APK download endpoint is served
     fetch('/downloads/st-vault-v1.0.0.apk', { method: 'HEAD' })
       .then(r => {
@@ -4736,6 +5063,23 @@ async function initApp() {
     showToast(nextOn ? '已开启前端卡片渲染（独立沙盒 iframe）' : '已关闭前端卡片渲染（前端代码自动折叠）');
   });
 
+  const cotToggleBtn = $('btn-toggle-cot-fold');
+  if (cotToggleBtn) {
+    cotToggleBtn.addEventListener('click', async () => {
+      const nextOn = !(state.settings.cotFoldEnabled !== false);
+      state.settings.cotFoldEnabled = nextOn;
+      await saveVaultState(state);
+      renderReader();
+      updateSandboxPreview();
+      showToast(nextOn ? '已开启自动收纳思维链' : '已关闭自动收纳思维链');
+    });
+  }
+
+  const manageCotBtn = $('btn-manage-cot-rules');
+  if (manageCotBtn) {
+    manageCotBtn.addEventListener('click', openCotRulesModal);
+  }
+
   $('btn-doc-settings').addEventListener('click', () => {
     openArchiveSettingsModal(getCurrentArchive());
   });
@@ -4755,6 +5099,7 @@ async function initApp() {
     arch.messages.push(newFloor);
     arch.updatedAt = Date.now();
     await saveVaultState(state);
+    renderArchiveList();
     renderReader();
     openEditFloorModal(arch, newFloor, arch.messages.length - 1);
   });
@@ -4806,6 +5151,10 @@ async function initApp() {
     updateSandboxPreview();
   });
 
+  const regexManageCotBtn = $('btn-regex-manage-cot-rules');
+  if (regexManageCotBtn) {
+    regexManageCotBtn.addEventListener('click', openCotRulesModal);
+  }
   $('btn-new-regex-group').addEventListener('click', openNewRegexGroupModal);
 
   $('regex-filter-tabs').querySelectorAll('.chip').forEach(tab => {
@@ -4910,24 +5259,28 @@ async function initApp() {
   });
 
   // Sync & Backup events
-  $('btn-toggle-receiver').addEventListener('click', () => {
+  $('btn-toggle-receiver').addEventListener('click', async () => {
     if (window.AndroidBridge && typeof window.AndroidBridge.startReceiver === 'function') {
       if (!receiverOnline) {
         receiverOnline = Boolean(window.AndroidBridge.startReceiver(9527));
+        state.settings.localReceiverAutoStartV2 = receiverOnline;
         showToast(receiverOnline ? '本地接收端已启动 (127.0.0.1:9527)' : '端口启动失败');
       } else {
         window.AndroidBridge.stopReceiver();
         receiverOnline = false;
-        showToast('已关闭本地接收端');
+        state.settings.localReceiverAutoStartV2 = false;
+        showToast('已关闭本地接收端（下次启动将保持关闭）');
       }
     } else {
       receiverOnline = !receiverOnline;
+      state.settings.localReceiverAutoStartV2 = receiverOnline;
       showToast(
         receiverOnline
           ? '预览接收状态已开启（安卓 APK 内将真实监听 127.0.0.1:9527）'
-          : '已关闭本地接收状态'
+          : '已手动关闭本地接收状态（下次启动将保持关闭）'
       );
     }
+    await saveVaultState(state);
     updateReceiverUi();
   });
 

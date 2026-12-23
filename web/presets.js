@@ -11,7 +11,7 @@ export const DEFAULT_REGEX_RULES = [
     trimStrings: [],
     mode: 'surface',
     scope: 'ai',
-    enabled: true,
+    enabled: false,
   },
   {
     id: 'rx_status_bar',

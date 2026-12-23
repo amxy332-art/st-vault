@@ -1240,6 +1240,27 @@
       const swipes = Array.isArray(m.swipes) && m.swipes.length > 0 ? m.swipes : [m.mes || ''];
       const msgVariables = extractMessageVariablesSnapshot(m, swipeId);
       const swipeVariables = extractSwipeVariablesSnapshot(m, swipes.length);
+      const topReasoning = (m.extra && typeof m.extra.reasoning === 'string' && m.extra.reasoning)
+        ? m.extra.reasoning
+        : (typeof m.reasoning === 'string' && m.reasoning ? m.reasoning : '');
+      let exportedSwipeInfo;
+      if (Array.isArray(m.swipe_info) && m.swipe_info.length > 0) {
+        let hasSwipeReasoning = false;
+        const slimInfo = new Array(Math.max(m.swipe_info.length, swipes.length)).fill(null);
+        for (let si = 0; si < m.swipe_info.length; si++) {
+          const entry = m.swipe_info[si];
+          const sr = entry && entry.extra && typeof entry.extra.reasoning === 'string' && entry.extra.reasoning
+            ? entry.extra.reasoning
+            : '';
+          if (sr) {
+            hasSwipeReasoning = true;
+            slimInfo[si] = { extra: { reasoning: sr } };
+          }
+        }
+        if (hasSwipeReasoning) {
+          exportedSwipeInfo = slimInfo;
+        }
+      }
       const exportedMsg = {
         floorIndex: idx + 1,
         name: m.name || (m.is_user ? userName : charName),
@@ -1248,8 +1269,11 @@
         swipe_id: swipeId,
         swipes,
         mes: m.mes || '',
-        extra: m.extra && m.extra.reasoning ? { reasoning: m.extra.reasoning } : undefined,
+        extra: topReasoning ? { reasoning: topReasoning } : undefined,
       };
+      if (exportedSwipeInfo) {
+        exportedMsg.swipe_info = exportedSwipeInfo;
+      }
       if (msgVariables) {
         exportedMsg.variables = msgVariables;
       }

@@ -275,11 +275,172 @@ export function normalizeAppearancePreset(raw) {
   };
 }
 
+export const DEFAULT_COT_RULES = [
+  {
+    id: 'cot_xml_think',
+    name: 'XML <think> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<think>',
+    endMarker: '</think>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_thinking',
+    name: 'XML <thinking> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<thinking>',
+    endMarker: '</thinking>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_thought',
+    name: 'XML <thought> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<thought>',
+    endMarker: '</thought>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_ant_thinking',
+    name: 'XML <antThinking> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<antThinking>',
+    endMarker: '</antThinking>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_cot',
+    name: 'XML <cot> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<cot>',
+    endMarker: '</cot>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_reasoning',
+    name: 'XML <reasoning> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<reasoning>',
+    endMarker: '</reasoning>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+  {
+    id: 'cot_xml_zh_think',
+    name: '中文 <思考> 标签',
+    enabled: true,
+    mode: 'pair',
+    startMarker: '<思考>',
+    endMarker: '</思考>',
+    allowMissingStart: true,
+    regex: '',
+    foldTitle: '',
+  },
+];
+
+export function createDefaultCotRules() {
+  return DEFAULT_COT_RULES.map(r => ({ ...r }));
+}
+
+export function normalizeCotRule(raw, idx = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const mode = raw.mode === 'regex' ? 'regex' : 'pair';
+  const startMarker = typeof raw.startMarker === 'string' ? raw.startMarker : '';
+  const endMarker = typeof raw.endMarker === 'string' ? raw.endMarker : '';
+  const regex = typeof raw.regex === 'string' ? raw.regex : '';
+  const allowMissingStart = mode === 'pair' ? Boolean(raw.allowMissingStart) : false;
+  if (mode === 'pair' && !endMarker.trim()) return null;
+  if (mode === 'pair' && !allowMissingStart && !startMarker.trim()) return null;
+  if (mode === 'regex' && !regex.trim()) return null;
+
+  const fallbackName = mode === 'pair'
+    ? `${startMarker || '(开头)'}...${endMarker}`
+    : (regex.slice(0, 28) || `自定义正则 ${idx + 1}`);
+
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('cot'),
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : fallbackName,
+    enabled: raw.enabled !== false,
+    mode,
+    startMarker,
+    endMarker,
+    allowMissingStart,
+    regex,
+    foldTitle: typeof raw.foldTitle === 'string' ? raw.foldTitle.trim() : '',
+  };
+}
+
+export function normalizeCotRules(rawRules) {
+  if (!Array.isArray(rawRules)) {
+    return createDefaultCotRules();
+  }
+  const seen = new Set();
+  const out = [];
+  rawRules.forEach((item, idx) => {
+    const norm = normalizeCotRule(item, idx);
+    if (!norm) return;
+    if (seen.has(norm.id)) {
+      norm.id = genId('cot');
+    }
+    seen.add(norm.id);
+    out.push(norm);
+  });
+  return out;
+}
+
+/**
+ * Resolve SillyTavern native reasoning field for a floor at the active swipe index.
+ * Priority: swipe_info[swipeIdx].extra.reasoning -> extra.reasoning -> reasoning.
+ */
+export function resolveNativeFloorReasoning(floor, swipeIdx = null) {
+  if (!floor || typeof floor !== 'object') return '';
+  const swipesLen = Array.isArray(floor.swipes) ? floor.swipes.length : 0;
+  const rawIdx = (typeof swipeIdx === 'number' && Number.isInteger(swipeIdx))
+    ? swipeIdx
+    : (typeof floor.swipe_id === 'number' && Number.isInteger(floor.swipe_id) ? floor.swipe_id : 0);
+  const idx = swipesLen > 0 ? Math.min(Math.max(0, rawIdx), swipesLen - 1) : Math.max(0, rawIdx);
+
+  if (Array.isArray(floor.swipe_info)) {
+    const entry = floor.swipe_info[idx];
+    const sr = entry && entry.extra && typeof entry.extra.reasoning === 'string'
+      ? entry.extra.reasoning.trim()
+      : '';
+    if (sr) return sr;
+  }
+  if (floor.extra && typeof floor.extra.reasoning === 'string' && floor.extra.reasoning.trim()) {
+    return floor.extra.reasoning.trim();
+  }
+  if (typeof floor.reasoning === 'string' && floor.reasoning.trim()) {
+    return floor.reasoning.trim();
+  }
+  return '';
+}
+
 function createBaseSettings() {
   return {
     theme: 'light',
     surfaceEnabled: true,
     frontendCardRenderEnabled: true,
+    cotFoldEnabled: true,
+    cotRules: createDefaultCotRules(),
+    localReceiverAutoStartV2: true,
     viewMode: 'floor',
     defaultCssThemeId: 'css_tavern_warm',
     autoDirectOnImport: false,
@@ -1106,6 +1267,9 @@ export function normalizeVaultState(raw) {
 
   const settings = { ...createBaseSettings(), ...(raw.settings || {}) };
   settings.frontendCardRenderEnabled = settings.frontendCardRenderEnabled !== false;
+  settings.cotFoldEnabled = settings.cotFoldEnabled !== false;
+  settings.cotRules = normalizeCotRules(raw.settings?.cotRules);
+  settings.localReceiverAutoStartV2 = settings.localReceiverAutoStartV2 !== false;
   settings.readerStyle = { ...DEFAULT_READER_STYLE, ...(settings.readerStyle || {}) };
   settings.appearancePresets = Array.isArray(settings.appearancePresets)
     ? settings.appearancePresets.map(normalizeAppearancePreset).filter(Boolean)
@@ -1601,12 +1765,7 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
   const isUser = Boolean(msg.is_user);
   const speaker = msg.name || (isUser ? fallbackUser : fallbackChar);
 
-  let baseText = typeof msg.mes === 'string' ? msg.mes : (typeof msg.content === 'string' ? msg.content : '');
-  if (msg.extra && typeof msg.extra.reasoning === 'string' && msg.extra.reasoning.trim()) {
-    if (!/<(?:thinking|cot|thought)>/i.test(baseText)) {
-      baseText = `<thinking>\n${msg.extra.reasoning.trim()}\n</thinking>\n${baseText}`;
-    }
-  }
+  const baseText = typeof msg.mes === 'string' ? msg.mes : (typeof msg.content === 'string' ? msg.content : '');
 
   const swipes = Array.isArray(msg.swipes) && msg.swipes.length > 0 ? [...msg.swipes] : [baseText];
   const swipeId = typeof msg.swipe_id === 'number' && msg.swipe_id >= 0 && msg.swipe_id < swipes.length
@@ -1626,6 +1785,12 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
     swipes,
     mes: swipes[swipeId] ?? baseText,
   };
+  if (msg.extra && typeof msg.extra.reasoning === 'string' && msg.extra.reasoning.trim()) {
+    floorObj.extra = { reasoning: msg.extra.reasoning };
+  }
+  if (typeof msg.reasoning === 'string' && msg.reasoning.trim()) {
+    floorObj.reasoning = msg.reasoning;
+  }
   const swipeInfo = cloneSwipeInfoArray(msg.swipe_info, swipes.length);
   if (swipeInfo) {
     floorObj.swipe_info = swipeInfo;
@@ -1818,11 +1983,22 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
 export function mergeVaultStates(current, incomingRaw) {
   const isConfigOnly = incomingRaw && incomingRaw.type === 'st_vault_config_backup';
   const merged = structuredClone(normalizeVaultState(current));
+  const existingCotRules = normalizeCotRules(merged.settings?.cotRules);
 
   if (incomingRaw && incomingRaw.settings) {
+    const incomingHasCotRules = Array.isArray(incomingRaw.settings.cotRules);
+    let nextCotRules = existingCotRules;
+    if (incomingHasCotRules) {
+      const cotMap = new Map(existingCotRules.map(r => [r.id, r]));
+      for (const r of normalizeCotRules(incomingRaw.settings.cotRules)) {
+        cotMap.set(r.id, r);
+      }
+      nextCotRules = Array.from(cotMap.values());
+    }
     merged.settings = {
       ...merged.settings,
       ...incomingRaw.settings,
+      cotRules: nextCotRules,
       readerStyle: {
         ...(merged.settings?.readerStyle || DEFAULT_READER_STYLE),
         ...(incomingRaw.settings?.readerStyle || {}),

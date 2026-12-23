@@ -661,21 +661,196 @@ function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
   return changed ? outSegments.join('\n\n') : src;
 }
 
+function escapeCotHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Validate and compile a user-supplied CoT regex string (supports /pattern/flags and bare patterns).
+ * Always ensures the `g` flag is enabled for multi-segment extraction within a floor.
+ */
+export function validateCotRegexInput(patternInput) {
+  const raw = String(patternInput ?? '').trim();
+  if (!raw) {
+    return { ok: false, regex: null, error: '请输入正则表达式' };
+  }
+
+  let body = raw;
+  let flags = 'gi';
+
+  const slashMatch = raw.match(/^\/([\s\S]*)\/([a-zA-Z]*)$/);
+  if (slashMatch) {
+    body = unescapeRegexSlashes(slashMatch[1]);
+    flags = slashMatch[2] || '';
+  }
+
+  if (!/^[dgimsuvy]*$/.test(flags)) {
+    return { ok: false, regex: null, error: `包含无效的正则修饰符：${flags}` };
+  }
+  const uniqueFlags = Array.from(new Set((flags + 'g').split(''))).join('');
+
+  try {
+    const regex = new RegExp(body, uniqueFlags);
+    return { ok: true, regex, error: '' };
+  } catch (err) {
+    return { ok: false, regex: null, error: err?.message || '正则表达式语法无效' };
+  }
+}
+
+/**
+ * Extract Chain-of-Thought blocks before sandbox card extraction & Markdown rendering,
+ * replacing them with `\u0000COTBLOCK_N\u0000` placeholders so fenced CoT blocks or
+ * custom wrappers are never swallowed by Markdown code blocks or frontend card sandboxes.
+ */
+export function extractCotBlocks(src, { cotEnabled = true, cotRules = [], nativeReasoning = '' } = {}) {
+  const input = String(src ?? '');
+  if (!cotEnabled) {
+    return { text: input, cotBlocks: [] };
+  }
+
+  const cotBlocks = [];
+  const pushBlock = (rawTitle, rawContent) => {
+    const cleaned = String(rawContent ?? '').trim();
+    if (!cleaned) return '';
+    const title = String(rawTitle ?? '').trim() || '思考过程';
+    const idx = cotBlocks.length;
+    cotBlocks.push({ title, content: cleaned });
+    return `\n\n\u0000COTBLOCK_${idx}\u0000\n\n`;
+  };
+
+  let working = input;
+
+  // 1. SillyTavern native reasoning field (msg.reasoning / msg.extra.reasoning / swipe_info[i].extra.reasoning)
+  const nativeTrimmed = String(nativeReasoning ?? '').trim();
+  if (nativeTrimmed && !working.includes(nativeTrimmed)) {
+    const placeholder = pushBlock('思考过程', nativeTrimmed);
+    if (placeholder) {
+      working = `${placeholder}${working}`;
+    }
+  }
+
+  // 2. User-configurable CoT recognition rules (pair & regex modes)
+  const rules = Array.isArray(cotRules) ? cotRules : [];
+  for (const rule of rules) {
+    if (!rule || rule.enabled === false) continue;
+
+    if (rule.mode === 'regex') {
+      const compiled = validateCotRegexInput(rule.regex);
+      if (!compiled.ok || !compiled.regex) continue;
+      working = working.replace(compiled.regex, (...args) => {
+        const fullMatch = args[0];
+        if (!fullMatch || fullMatch.includes('\u0000COTBLOCK_')) return fullMatch;
+        const firstGroup = typeof args[1] === 'string' && args[1].trim().length > 0 ? args[1] : fullMatch;
+        return pushBlock(rule.foldTitle, firstGroup);
+      });
+      continue;
+    }
+
+    // 'pair' mode
+    const startMarker = typeof rule.startMarker === 'string' ? rule.startMarker : '';
+    const endMarker = typeof rule.endMarker === 'string' ? rule.endMarker : '';
+    const allowMissingStart = Boolean(rule.allowMissingStart);
+    if (!endMarker) continue;
+    if (!allowMissingStart && !startMarker) continue;
+
+    // Detect simple XML tag pair like <think>...</think> to allow attributes & case-insensitive matching
+    const xmlMatch = startMarker.trim().match(/^<([a-zA-Z\u4e00-\u9fff][\w\u4e00-\u9fff-]*)>$/);
+    const isXmlTagPair = Boolean(
+      xmlMatch && endMarker.trim().toLowerCase() === `</${xmlMatch[1].toLowerCase()}>`
+    );
+
+    // Prefill fallback: ONLY when no startMarker exists before the first endMarker at the floor start
+    if (allowMissingStart) {
+      const prefixMatch = working.match(/^(?:\s|\u0000COTBLOCK_\d+\u0000)*/);
+      const prefixLen = prefixMatch ? prefixMatch[0].length : 0;
+      const rest = working.slice(prefixLen);
+
+      let startRe = null;
+      let endRe = null;
+      if (isXmlTagPair) {
+        const tagEsc = escapeRegExp(xmlMatch[1]);
+        startRe = new RegExp(`<${tagEsc}(?:\\s[^>]*)?>`, 'i');
+        endRe = new RegExp(`<\\/${tagEsc}\\s*>`, 'i');
+      } else {
+        startRe = startMarker ? new RegExp(escapeRegExp(startMarker)) : null;
+        endRe = new RegExp(escapeRegExp(endMarker));
+      }
+
+      const endHit = endRe.exec(rest);
+      const startHit = startRe ? startRe.exec(rest) : null;
+      if (endHit && (!startHit || endHit.index < startHit.index)) {
+        const prefillBody = rest.slice(0, endHit.index);
+        if (!prefillBody.includes('\u0000COTBLOCK_')) {
+          const replacement = pushBlock(rule.foldTitle, prefillBody);
+          working = working.slice(0, prefixLen) + replacement + rest.slice(endHit.index + endHit[0].length);
+        }
+      }
+    }
+
+    // Normal paired matching (supports multiple CoT blocks per floor)
+    if (startMarker) {
+      let pairRe;
+      if (isXmlTagPair) {
+        const tagEsc = escapeRegExp(xmlMatch[1]);
+        pairRe = new RegExp(`<${tagEsc}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagEsc}\\s*>`, 'gi');
+      } else {
+        pairRe = new RegExp(`${escapeRegExp(startMarker)}([\\s\\S]*?)${escapeRegExp(endMarker)}`, 'g');
+      }
+      working = working.replace(pairRe, (fullMatch, inner) => {
+        if (fullMatch.includes('\u0000COTBLOCK_')) return fullMatch;
+        return pushBlock(rule.foldTitle, inner);
+      });
+    }
+  }
+
+  return { text: working, cotBlocks };
+}
+
+function renderCotFoldBarHtml(block) {
+  if (!block || !block.content) return '';
+  const safeTitle = escapeCotHtml(block.title || '思考过程');
+  const charCount = block.content.replace(/\s+/g, '').length;
+  const paragraphs = block.content
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean)
+    .map(p => `<p>${escapeCotHtml(p).replace(/\n/g, '<br />')}</p>`)
+    .join('\n');
+
+  return `<details class="st-cot-details mes_reasoning_details"><summary class="st-cot-summary mes_reasoning_summary"><span class="mes_reasoning_header"><span class="mes_reasoning_header_title">${safeTitle}</span><span class="st-cot-meta">（约 ${charCount} 字）</span></span></summary><div class="st-cot-content mes_reasoning">${paragraphs}</div></details>`;
+}
+
 /**
  * Convert processed floor text (after surface regex pipeline + macro substitution)
  * into `{ html, extractedStyles, trackACards, staticShadowCards }` ready for Shadow DOM injection.
  * Pipeline order:
- *   Surface Regex -> Fenced frontend card extraction -> Track A bare HTML extraction
+ *   Surface Regex -> CoT extraction & placeholder -> Fenced & bare frontend card extraction
  *   (iframe sandbox for docs/scripts vs Shadow DOM for static <style>+HTML)
- *   -> Sanitization & Markdown rendering -> Restore safe placeholders
+ *   -> Sanitization & Markdown rendering -> Restore safe placeholders & CoT fold bar DOM
  *   -> (in mountShadowFloor) Mount Shadow DOM static cards & sandbox <iframe> nodes -> Dialogue quote coloring
  */
-export function renderFloorMarkup(processedText, macroCtx = {}) {
+export function renderFloorMarkup(processedText, macroCtx = {}, options = {}) {
   let src = replaceMacros(String(processedText ?? '').replace(/\r\n?/g, '\n'), macroCtx);
 
   const trackACards = [];
   const staticShadowCards = [];
   const codePlaceholders = [];
+
+  // 0. Extract CoT blocks into placeholders BEFORE fenced code & sandbox card extraction
+  const nativeReasoning = options.nativeReasoning
+    ? replaceMacros(String(options.nativeReasoning).replace(/\r\n?/g, '\n'), macroCtx)
+    : '';
+  const { text: afterCot, cotBlocks } = extractCotBlocks(src, {
+    cotEnabled: Boolean(options.cotEnabled),
+    cotRules: options.cotRules || [],
+    nativeReasoning,
+  });
+  src = afterCot;
 
   // 1. Pre-extract fenced code blocks FIRST (matching isFrontendHtml -> \u0000SANDBOXCARD_N\u0000,
   //    plain code fences -> \u0000CODEBLOCK_N\u0000), preventing Track A from colliding with fenced <!DOCTYPE>
@@ -716,12 +891,12 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   // 7. Apply inline emphasis & dialogue quote highlighting strictly on prose
   src = formatOutsideHtmlTags(src);
 
-  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/SANDBOXCARD/SHADOWCARD placeholders)
+  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/SANDBOXCARD/SHADOWCARD/COTBLOCK placeholders)
   const blocks = src.trim().split(/\n{2,}/);
   const htmlBlocks = blocks.map(block => {
     const trimmed = block.trim();
     if (!trimmed) return '';
-    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK|SANDBOXCARD|SHADOWCARD)_\d+\u0000$/.test(trimmed)) {
+    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK|SANDBOXCARD|SHADOWCARD|COTBLOCK)_\d+\u0000$/.test(trimmed)) {
       return trimmed;
     }
     if (/^<!--ST_SANDBOX_CARD_\d+-->$/.test(trimmed)) {
@@ -735,7 +910,8 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
 
   let finalHtml = htmlBlocks.filter(Boolean).join('\n');
 
-  // 9. Restore protected HTML cards, code blocks, and safe <div> card placeholders AFTER sanitization
+  // 9. Restore protected HTML cards, code blocks, CoT fold bars, and safe <div> card placeholders AFTER sanitization
+  finalHtml = finalHtml.replace(/\u0000COTBLOCK_(\d+)\u0000/g, (_, idx) => renderCotFoldBarHtml(cotBlocks[Number(idx)]));
   finalHtml = finalHtml.replace(/\u0000HTMLBLOCK_(\d+)\u0000/g, (_, idx) => htmlBlockPlaceholders[Number(idx)] || '');
   finalHtml = finalHtml.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
   finalHtml = finalHtml.replace(
@@ -752,6 +928,7 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
     extractedStyles: extractedStyles.join('\n'),
     trackACards,
     staticShadowCards,
+    cotBlocks,
   };
 }
 
@@ -990,6 +1167,70 @@ details.st-card-collapsed > pre.st-card-collapsed-code {
   border-top: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
   max-height: 360px;
   overflow: auto;
+}
+:where(.st-cot-details) {
+  margin: 0 0 0.85em;
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.22));
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.06);
+  overflow: hidden;
+}
+:where(.st-cot-details[open]) {
+  background: rgba(128, 128, 128, 0.05);
+}
+:where(.st-cot-summary) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  font-size: 0.86em;
+  line-height: 1.45;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.92));
+}
+:where(.st-cot-summary::-webkit-details-marker) {
+  display: none;
+}
+:where(.st-cot-summary::before) {
+  content: "▸";
+  display: inline-block;
+  font-size: 0.85em;
+  opacity: 0.72;
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+:where(.st-cot-details[open] > .st-cot-summary::before) {
+  transform: rotate(90deg);
+}
+:where(.mes_reasoning_header) {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+:where(.mes_reasoning_header_title) {
+  font-weight: 500;
+}
+:where(.st-cot-meta) {
+  font-size: 0.88em;
+  opacity: 0.7;
+}
+:where(.st-cot-content) {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.16));
+  font-size: 0.9em;
+  line-height: 1.65;
+  color: var(--text-secondary, inherit);
+  opacity: 0.92;
+}
+:where(.st-cot-content > p) {
+  margin: 0 0 0.55em;
+}
+:where(.st-cot-content > p:last-child) {
+  margin-bottom: 0;
 }
 `;
 
@@ -1430,10 +1671,17 @@ export function mountShadowFloor(
     ${adaptedGlobal.css ? `<style>${adaptedGlobal.css}</style>` : ''}
     ${adaptedArchive.css ? `<style>${adaptedArchive.css}</style>` : ''}
     ${adaptedExtracted.css ? `<style>${adaptedExtracted.css}</style>` : ''}
-    <div class="st-msg">${html}</div>
+    <div class="st-msg mes_text">${html}</div>
   `;
 
   const msgRoot = shadow.querySelector('.st-msg');
+  if (msgRoot) {
+    msgRoot.querySelectorAll('summary.st-cot-summary').forEach(sum => {
+      sum.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+    });
+  }
   hydrateStaticShadowCards(msgRoot, staticShadowCards);
   hydrateDualTrackSandboxCards(msgRoot, {
     trackACards,

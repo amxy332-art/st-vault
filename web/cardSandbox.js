@@ -214,7 +214,7 @@ function findMatchingCloseTag(src, tagName, afterOpenIdx, balanceNested = true) 
 }
 
 function isCotDetailsTag(openTagText) {
-  return /^<details\b[^>]*\bclass\s*=\s*(?:"[^"]*\bst-cot\b[^"]*"|'[^']*\bst-cot\b[^']*'|st-cot\b)/i.test(openTagText);
+  return /^<details\b[^>]*\bclass\s*=\s*(?:"[^"]*\b(?:st-cot|st-cot-details|mes_reasoning_details)\b[^"]*"|'[^']*\b(?:st-cot|st-cot-details|mes_reasoning_details)\b[^']*'|(?:st-cot|st-cot-details|mes_reasoning_details)\b)/i.test(openTagText);
 }
 
 /**
