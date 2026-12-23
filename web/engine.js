@@ -282,6 +282,7 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       item.groupName,
       item.folder,
       item.category,
+      item.tag,
     ].find(v => typeof v === 'string' && v.trim()) || '';
     const importGroup = typeof item.importGroup === 'string' && item.importGroup.trim()
       ? item.importGroup.trim()
@@ -324,6 +325,7 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       groupName: rawGroupName ? rawGroupName.trim() : '',
       importGroup,
       originGroup: typeof item.originGroup === 'string' && item.originGroup.trim() ? item.originGroup.trim() : '',
+      groupLockedByUser: Boolean(item.groupLockedByUser),
       presetName,
       sourceType,
       importOrigin: sourceType === 'preset' ? 'preset' : 'character',

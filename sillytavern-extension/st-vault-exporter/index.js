@@ -170,7 +170,7 @@
 
   function extractExplicitRegexGroup(r) {
     if (!r || typeof r !== 'object') return '';
-    const candidates = [r.group, r.groupName, r.folder, r.category];
+    const candidates = [r.group, r.folder, r.category, r.groupName, r.tag];
     for (const c of candidates) {
       if (typeof c === 'string' && c.trim()) return c.trim();
     }
@@ -205,7 +205,7 @@
       source: source || 'character',
     };
 
-    for (const key of ['group', 'groupName', 'folder', 'category']) {
+    for (const key of ['group', 'groupName', 'folder', 'category', 'tag']) {
       if (typeof r[key] === 'string' && r[key].trim()) {
         item[key] = r[key].trim();
       }
@@ -461,7 +461,7 @@
     };
 
     // Preserve any original group-like metadata fields if present
-    for (const key of ['group', 'groupName', 'folder', 'category']) {
+    for (const key of ['group', 'groupName', 'folder', 'category', 'tag']) {
       if (typeof r[key] === 'string' && r[key].trim()) {
         rule[key] = r[key].trim();
       }
@@ -469,18 +469,410 @@
 
     const explicitGroup = extractExplicitRegexGroup(r);
     const existingImportGroup = typeof r.importGroup === 'string' ? r.importGroup.trim() : '';
+    const detectedRealGroup = explicitGroup && !isPlaceholderGroupLabel(explicitGroup) ? explicitGroup : '';
+
+    if (detectedRealGroup) {
+      rule.group = detectedRealGroup;
+    }
+
     if (resolvedType === 'preset') {
       if (resolvedPresetName) {
         rule.presetName = resolvedPresetName;
       }
-      rule.importGroup = explicitGroup || existingImportGroup || (
+      rule.importGroup = detectedRealGroup || existingImportGroup || (
         resolvedPresetName ? `预设 · ${resolvedPresetName}` : '预设附加'
       );
     } else {
-      rule.importGroup = explicitGroup || existingImportGroup || '全局正则';
+      rule.importGroup = detectedRealGroup || existingImportGroup || '全局正则';
     }
 
     return rule;
+  }
+
+  function isPlaceholderGroupLabel(label) {
+    const clean = String(label || '').trim().toLowerCase();
+    if (!clean) return true;
+    return [
+      'undefined', 'null', 'none', 'default', 'ungrouped', 'all',
+      '默认', '默认分组', '未分组', '全部', '全局正则', '无分组',
+    ].includes(clean);
+  }
+
+  function cleanDomGroupTitle(rawText) {
+    let text = String(rawText || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) return '';
+    // Strip trailing count badges like "(3)", "（12）", "[4]", "3 条"
+    text = text
+      .replace(/\s*[\(\[（【]\s*\d+\s*(?:条|项|个)?\s*[\)\]）】]\s*$/u, '')
+      .replace(/\s+\d+\s*(?:条|项|个)\s*$/u, '')
+      .trim();
+    return text;
+  }
+
+  function extractDomFolderTitle(folderEl) {
+    if (!folderEl) return '';
+    // 1. Explicit data attributes on folder wrapper
+    if (typeof folderEl.getAttribute === 'function') {
+      for (const attr of ['data-group', 'data-folder', 'data-group-name', 'data-folder-name', 'data-category']) {
+        const val = folderEl.getAttribute(attr);
+        if (val && !isPlaceholderGroupLabel(val)) return val.trim();
+      }
+    }
+
+    // 2. Header / summary element text (stripping buttons, inputs, counters, icons)
+    const headerSelectors = [
+      ':scope > summary',
+      ':scope > .inline-drawer-header',
+      ':scope > .regex-folder-header',
+      ':scope > .regex-group-header',
+      ':scope > .folder-header',
+      ':scope > .group-header',
+      'summary',
+      '.folder-name',
+      '.group-name',
+      '.regex-folder-name',
+      '.regex-group-name',
+      '.inline-drawer-header b',
+      '.inline-drawer-header span',
+      '.title',
+    ];
+    for (const sel of headerSelectors) {
+      let headerEl = null;
+      try {
+        headerEl = typeof folderEl.querySelector === 'function' ? folderEl.querySelector(sel) : null;
+      } catch (_) {
+        continue;
+      }
+      if (!headerEl) continue;
+
+      let rawText = '';
+      if (typeof headerEl.cloneNode === 'function') {
+        const clone = headerEl.cloneNode(true);
+        if (typeof clone.querySelectorAll === 'function') {
+          clone.querySelectorAll('button, input, select, textarea, svg, i, .fa, .fa-solid, .fa-regular, .count, .badge, .menu_button').forEach(n => {
+            if (typeof n.remove === 'function') n.remove();
+          });
+        }
+        rawText = clone.textContent || '';
+      } else {
+        rawText = headerEl.textContent || '';
+      }
+      const cleaned = cleanDomGroupTitle(rawText);
+      if (cleaned && !isPlaceholderGroupLabel(cleaned)) {
+        return cleaned;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 3-Layer Global Regex Group Sniffer:
+   * Layer 1: Direct fields on the rule object (group / folder / category / groupName / tag)
+   * Layer 2: Dynamic scan of extension_settings & localStorage for third-party regex grouping plugins
+   * Layer 3: DOM folder/details structure fallback inside SillyTavern's regex panel
+   * Returns a Map keyed by rule.id (and `name:${scriptName}` for fallback lookup).
+   */
+  function buildGlobalRegexGroupMap(globalRules, ctx = null) {
+    const groupMap = new Map();
+    if (!Array.isArray(globalRules) || globalRules.length === 0) return groupMap;
+
+    const knownIds = new Set();
+    const knownNames = new Set();
+    const nameToIds = new Map();
+
+    for (const r of globalRules) {
+      if (!r || typeof r !== 'object') continue;
+      const id = r.id !== undefined && r.id !== null ? String(r.id).trim() : '';
+      const name = String(r.scriptName || r.script_name || '').trim();
+      if (id) knownIds.add(id);
+      if (name) {
+        knownNames.add(name);
+        if (id) {
+          if (!nameToIds.has(name)) nameToIds.set(name, []);
+          nameToIds.get(name).push(id);
+        }
+      }
+    }
+
+    const assignGroup = (targetKey, rawLabel, isNameKey = false) => {
+      const label = String(rawLabel || '').trim();
+      if (!label || isPlaceholderGroupLabel(label)) return;
+      if (isNameKey) {
+        const nk = `name:${targetKey}`;
+        if (!groupMap.has(nk)) groupMap.set(nk, label);
+        const mappedIds = nameToIds.get(targetKey) || [];
+        for (const id of mappedIds) {
+          if (!groupMap.has(id)) groupMap.set(id, label);
+        }
+      } else {
+        if (!groupMap.has(targetKey)) groupMap.set(targetKey, label);
+      }
+    };
+
+    const matchMemberAndAssign = (member, label) => {
+      if (typeof member === 'string') {
+        const s = member.trim();
+        if (!s) return false;
+        if (knownIds.has(s)) {
+          assignGroup(s, label, false);
+          return true;
+        }
+        if (knownNames.has(s)) {
+          assignGroup(s, label, true);
+          return true;
+        }
+        return false;
+      }
+      if (member && typeof member === 'object') {
+        let matched = false;
+        for (const idField of ['id', 'scriptId', 'script_id', 'regexId', 'regex_id']) {
+          const val = member[idField] !== undefined && member[idField] !== null ? String(member[idField]).trim() : '';
+          if (val && knownIds.has(val)) {
+            assignGroup(val, label, false);
+            matched = true;
+          }
+        }
+        for (const nameField of ['scriptName', 'script_name', 'name']) {
+          const val = typeof member[nameField] === 'string' ? member[nameField].trim() : '';
+          if (val && knownNames.has(val)) {
+            assignGroup(val, label, true);
+            matched = true;
+          }
+        }
+        return matched;
+      }
+      return false;
+    };
+
+    // ---- Layer 1: Direct fields on each rule ----
+    for (const r of globalRules) {
+      if (!r || typeof r !== 'object') continue;
+      const directGroup = extractExplicitRegexGroup(r);
+      if (!directGroup || isPlaceholderGroupLabel(directGroup)) continue;
+      const id = r.id !== undefined && r.id !== null ? String(r.id).trim() : '';
+      const name = String(r.scriptName || r.script_name || '').trim();
+      if (id) assignGroup(id, directGroup, false);
+      if (name) assignGroup(name, directGroup, true);
+    }
+
+    // ---- Layer 2: Dynamic scan of extension_settings & localStorage ----
+    const STRUCTURAL_KEYS_RE = /^(?:folders?|groups?|categories|tags?|items|scripts|rules|list|data|entries|presets|regex(?:es|Scripts)?|map|mapping|order|collapsed|settings|config)$/i;
+    const PLUGIN_KEY_RE = /regex|group|folder|tag|cat/i;
+
+    const extractLabelFromObj = (obj) => {
+      if (!obj || typeof obj !== 'object') return '';
+      for (const k of ['group', 'folder', 'groupName', 'folderName', 'category', 'tag', 'name', 'title', 'label']) {
+        if (typeof obj[k] === 'string' && obj[k].trim() && !isPlaceholderGroupLabel(obj[k])) {
+          return obj[k].trim();
+        }
+      }
+      return '';
+    };
+
+    const scanContainer = (node, depth = 0, visited = new WeakSet()) => {
+      if (!node || typeof node !== 'object' || depth > 5) return;
+      if (visited.has(node)) return;
+      visited.add(node);
+
+      if (Array.isArray(node)) {
+        for (const entry of node) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          const label = extractLabelFromObj(entry);
+          const listCandidates = [
+            entry.scripts,
+            entry.ids,
+            entry.regexIds,
+            entry.scriptIds,
+            entry.items,
+            entry.list,
+            entry.rules,
+            entry.members,
+          ];
+          let consumedList = false;
+          if (label) {
+            for (const list of listCandidates) {
+              if (!Array.isArray(list)) continue;
+              for (const member of list) {
+                if (matchMemberAndAssign(member, label)) {
+                  consumedList = true;
+                }
+              }
+            }
+          }
+          if (!consumedList) {
+            scanContainer(entry, depth + 1, visited);
+          }
+        }
+        return;
+      }
+
+      const entries = Object.entries(node);
+      for (const [k, v] of entries) {
+        const keyStr = String(k).trim();
+        if (!keyStr) continue;
+
+        // Pattern C: { [knownId | knownName]: "groupName" | { group / folder / name } }
+        if (knownIds.has(keyStr) || knownNames.has(keyStr)) {
+          const isNameOnly = !knownIds.has(keyStr);
+          if (typeof v === 'string' && v.trim()) {
+            assignGroup(keyStr, v.trim(), isNameOnly);
+            continue;
+          }
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const label = extractLabelFromObj(v);
+            if (label) {
+              assignGroup(keyStr, label, isNameOnly);
+              continue;
+            }
+          }
+        }
+
+        // Pattern B: { "GroupName": [id1, id2, ...] }
+        if (Array.isArray(v)) {
+          if (!STRUCTURAL_KEYS_RE.test(keyStr) && !isPlaceholderGroupLabel(keyStr)) {
+            let matchedAny = false;
+            for (const member of v) {
+              if (matchMemberAndAssign(member, keyStr)) {
+                matchedAny = true;
+              }
+            }
+            if (matchedAny) continue;
+          }
+          scanContainer(v, depth + 1, visited);
+          continue;
+        }
+
+        if (v && typeof v === 'object') {
+          scanContainer(v, depth + 1, visited);
+        }
+      }
+    };
+
+    const pluginSources = [];
+    const extSettingsList = [
+      ctx?.extensionSettings,
+      typeof window !== 'undefined' ? window.extension_settings : null,
+    ].filter(s => s && typeof s === 'object');
+
+    for (const extSettings of extSettingsList) {
+      for (const [key, val] of Object.entries(extSettings)) {
+        if (key === 'regex' || key === EXT_KEY) continue;
+        if (!PLUGIN_KEY_RE.test(key)) continue;
+        if (val && typeof val === 'object') {
+          pluginSources.push(val);
+        }
+      }
+    }
+
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        const len = typeof localStorage.length === 'number' ? localStorage.length : 0;
+        for (let i = 0; i < len; i++) {
+          const lsKey = localStorage.key(i);
+          if (!lsKey || !PLUGIN_KEY_RE.test(lsKey)) continue;
+          const rawVal = localStorage.getItem(lsKey);
+          if (typeof rawVal !== 'string') continue;
+          const trimmed = rawVal.trim();
+          if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) continue;
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object') {
+              pluginSources.push(parsed);
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    const visited = new WeakSet();
+    for (const src of pluginSources) {
+      try {
+        scanContainer(src, 0, visited);
+      } catch (_) {}
+    }
+
+    // ---- Layer 3: DOM folder/details structure fallback ----
+    try {
+      if (typeof document !== 'undefined' && document) {
+        const rootSelectors = ['#saved_regex_scripts', '#global_regex_scripts', '#regex_container'];
+        const roots = rootSelectors
+          .map(sel => (typeof document.querySelector === 'function' ? document.querySelector(sel) : null))
+          .filter(Boolean);
+
+        if (roots.length > 0) {
+          const allUnmapped = globalRules.filter(r => {
+            const id = r?.id !== undefined && r?.id !== null ? String(r.id).trim() : '';
+            const name = String(r?.scriptName || r?.script_name || '').trim();
+            return (!id || !groupMap.has(id)) && (!name || !groupMap.has(`name:${name}`));
+          });
+
+          if (allUnmapped.length > 0) {
+            const findNodeForId = (root, targetId) => {
+              if (!targetId || typeof root.querySelectorAll !== 'function') return null;
+              const candidates = root.querySelectorAll('[id], [data-id], [data-script-id], [data-regex-id]');
+              for (const el of candidates) {
+                if (
+                  el.id === targetId ||
+                  (typeof el.getAttribute === 'function' && (
+                    el.getAttribute('data-id') === targetId ||
+                    el.getAttribute('data-script-id') === targetId ||
+                    el.getAttribute('data-regex-id') === targetId
+                  ))
+                ) {
+                  return el;
+                }
+              }
+              return null;
+            };
+
+            const isFolderContainer = (el) => {
+              if (!el || el.nodeType !== 1) return false;
+              const tag = String(el.tagName || '').toUpperCase();
+              if (tag === 'DETAILS') return true;
+              const cls = typeof el.className === 'string' ? el.className : '';
+              if (/(?:^|\s)(?:regex-folder|regex-group|regex_folder|regex_group|inline-drawer|folder-container|group-container)(?:\s|$)/i.test(cls)) {
+                return true;
+              }
+              if (typeof el.getAttribute === 'function') {
+                if (el.getAttribute('data-group') || el.getAttribute('data-folder') || el.getAttribute('data-category')) {
+                  return true;
+                }
+              }
+              return false;
+            };
+
+            for (const r of allUnmapped) {
+              const id = r?.id !== undefined && r?.id !== null ? String(r.id).trim() : '';
+              const name = String(r?.scriptName || r?.script_name || '').trim();
+              if (!id) continue;
+
+              for (const root of roots) {
+                const node = findNodeForId(root, id);
+                if (!node) continue;
+                let cur = node.parentElement || node.parentNode;
+                while (cur && cur !== root && cur !== document.body) {
+                  if (isFolderContainer(cur)) {
+                    const folderTitle = extractDomFolderTitle(cur);
+                    if (folderTitle) {
+                      assignGroup(id, folderTitle, false);
+                      if (name) assignGroup(name, folderTitle, true);
+                      break;
+                    }
+                  }
+                  cur = cur.parentElement || cur.parentNode;
+                }
+                if (groupMap.has(id)) break;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return groupMap;
   }
 
   function deduplicateGlobalRegexRules(rules) {
@@ -504,7 +896,7 @@
 
   /**
    * Collect enabled global regexes strictly from `ctx.extensionSettings.regex`
-   * (with TavernHelper global scope fallback). Tags each rule with `scope: 'global'` / `sourceType: 'global'`.
+   * (with TavernHelper global scope fallback), enriched with 3-layer group detection.
    */
   function collectActiveGlobalRegexesOnly(ctx, { includePromptOnly = true } = {}) {
     const rawCandidates = [];
@@ -523,10 +915,20 @@
       console.warn('[ST Vault] Failed to read active global regexes:', e);
     }
 
+    const groupMap = buildGlobalRegexGroupMap(rawCandidates, ctx);
+
     const normalizedList = [];
     for (const raw of rawCandidates) {
       const rule = normalizeGlobalRegexRule(raw, { allowPromptOnly: includePromptOnly, scope: 'global' });
-      if (rule) normalizedList.push(rule);
+      if (!rule) continue;
+      const idKey = rule.id ? String(rule.id).trim() : '';
+      const nameKey = rule.scriptName ? `name:${String(rule.scriptName).trim()}` : '';
+      const sniffedGroup = (idKey && groupMap.get(idKey)) || (nameKey && groupMap.get(nameKey)) || '';
+      if (sniffedGroup && !isPlaceholderGroupLabel(sniffedGroup)) {
+        rule.group = sniffedGroup;
+        rule.importGroup = sniffedGroup;
+      }
+      normalizedList.push(rule);
     }
 
     return deduplicateGlobalRegexRules(normalizedList);
@@ -1066,7 +1468,7 @@
           chkClass: 'stv-global-rx-chk',
           dataAttr: 'data-global-rx-idx',
           checked: selectedGlobalRegexIdx.has(i),
-          tagText: '全局',
+          tagText: r.group || '未分组/全局',
         })).join('')
       : `<div class="stv-regex-empty">当前未检测到启用的全局正则</div>`;
 
@@ -1077,7 +1479,7 @@
           chkClass: 'stv-preset-rx-chk',
           dataAttr: 'data-preset-rx-idx',
           checked: selectedPresetRegexIdx.has(i),
-          tagText: r.group || presetRegexInfo.presetName,
+          tagText: r.group || (presetRegexInfo.hasPresetName ? `预设 · ${presetRegexInfo.presetName}` : '预设附加'),
         })).join('')
       : `<div class="stv-regex-empty">当前激活预设「${escapeHtml(presetRegexInfo.presetName)}」未检测到启用的正则脚本</div>`;
 

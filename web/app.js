@@ -46,6 +46,8 @@ import {
   mergeCharacterRegexRules,
   mergeGlobalRegexRules,
   syncActiveGlobalRegexRules,
+  isDefaultPlaceholderGroupName,
+  recordRegexGroupLocation,
   resolveActiveFloorVariables,
   deleteFloorSwipeAt,
   createRegexGroup,
@@ -2599,6 +2601,7 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
   const promptOnlyBadge = isPromptOnlyRule(r)
     ? `<span class="badge badge-prompt-only" title="酒馆仅提示词（promptOnly）规则，离线阅读渲染时自动硬跳过">仅提示词·阅读跳过</span>`
     : '';
+  const originBadge = buildRegexOriginBadgeHtml(r);
 
   return `
     <div class="quick-rx-card ${r.enabled ? '' : 'disabled'}">
@@ -2608,6 +2611,7 @@ function buildQuickRegexCardHtml(r, { charName, scopeLabel, editingRuleId }) {
             <span class="rule-name">${escapeHtml(r.name)}</span>
             <span class="badge ${isSurface ? 'badge-surface' : 'badge-direct'}">${isSurface ? '表面' : '直接'}</span>
             <span class="badge">${scopeLabel[r.scope] || '全部'}</span>
+            ${originBadge}
             ${promptOnlyBadge}
           </div>
           <code class="rule-pattern-preview">${escapeHtml(r.findRegex)}</code>
@@ -3941,6 +3945,13 @@ function openRegexEditModal(existingRule = null) {
           const groupId = $('m-rx-group').value || null;
           const targetGroupObj = groupId ? (state.regexGroups || []).find(g => g.id === groupId) : null;
           const resolvedGroupName = targetGroupObj ? targetGroupObj.name : '';
+          const groupChanged = existingRule
+            ? (groupId || null) !== (existingRule.groupId || null)
+            : Boolean(groupId);
+          const hasNonDefaultGroup = Boolean(resolvedGroupName && !isDefaultPlaceholderGroupName(resolvedGroupName));
+          const groupLockedByUser = bindType !== 'character'
+            && hasNonDefaultGroup
+            && (groupChanged || Boolean(r.groupLockedByUser));
 
           const scope = $('m-rx-scope').value;
           const resolvedSourceType = bindType === 'character'
@@ -3965,6 +3976,7 @@ function openRegexEditModal(existingRule = null) {
             characterId,
             groupId,
             group: resolvedGroupName,
+            groupLockedByUser,
             sourceType: resolvedSourceType,
             source: r.source || 'manual',
             order: typeof r.order === 'number' ? r.order : state.regexRules.length,
@@ -3980,7 +3992,11 @@ function openRegexEditModal(existingRule = null) {
           }
 
           if (bindType !== 'character') {
-            recordRegexGroupLocation(state, updated, resolvedGroupName);
+            if (groupLockedByUser) {
+              recordRegexGroupLocation(state, updated, resolvedGroupName);
+            } else if (groupChanged || !hasNonDefaultGroup) {
+              recordRegexGroupLocation(state, updated, '');
+            }
           }
 
           await saveVaultState(state);
@@ -4279,8 +4295,9 @@ async function ingestNewArchiveObject(importBundle) {
   renderArchiveList();
   renderReader();
   renderSyncStats();
-  if (globalSync.synced > 0) {
+  if (globalSync.synced > 0 || addedRx > 0) {
     renderRegexList();
+    updateSandboxPreview();
   }
 
   const groupName = getCharacterGroupName(charObj, groupId);
@@ -4288,7 +4305,8 @@ async function ingestNewArchiveObject(importBundle) {
   const cleanHint = autoCleaned > 0 ? `，自动直接清洗 ${autoCleaned} 楼` : '';
   showToast(`已归入「${charObj.name} / ${groupName}」（${archive.messages.length} 楼${rxHint}${cleanHint}）`);
   if (globalSync.synced > 0) {
-    showToast(`已同步 ${globalSync.synced} 条生效的全局正则`);
+    const grpPart = globalSync.groupUpdated > 0 ? `（含分组更新 ${globalSync.groupUpdated}）` : '';
+    showToast(`全局/预设正则已同步：新增 ${globalSync.added}，更新 ${globalSync.updated}${grpPart}`);
   }
 }
 
