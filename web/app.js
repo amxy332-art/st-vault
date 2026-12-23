@@ -2276,7 +2276,7 @@ function renderReader() {
     const swipeHtml = swipes.length > 1
       ? `<span class="swipe-nav">
            <button type="button" class="icon-btn" data-act="prev-swipe" title="上一分支" aria-label="上一分支">‹</button>
-           <span>${swipeIdx + 1}/${swipes.length}</span>
+           <span class="swipe-jump-trigger" data-act="jump-swipe" role="button" tabindex="0" title="点击输入数字跳转滑动页" aria-label="当前第 ${swipeIdx + 1} 页，共 ${swipes.length} 页，点击跳转">${swipeIdx + 1}/${swipes.length}</span>
            <button type="button" class="icon-btn" data-act="next-swipe" title="下一分支" aria-label="下一分支">›</button>
          </span>`
       : '';
@@ -2361,6 +2361,23 @@ function renderReader() {
       inPageMatchMarks.push(...marks);
     }
 
+    const applySwipeIndex = async (targetIdx) => {
+      const clampedIdx = Math.min(Math.max(0, targetIdx), swipes.length - 1);
+      floor.swipe_id = clampedIdx;
+      floor.mes = swipes[clampedIdx];
+      if (Array.isArray(floor.swipe_variables)) {
+        const nextVars = floor.swipe_variables[clampedIdx];
+        if (nextVars && typeof nextVars === 'object' && !Array.isArray(nextVars) && Object.keys(nextVars).length > 0) {
+          floor.variables = JSON.parse(JSON.stringify(nextVars));
+        } else {
+          delete floor.variables;
+        }
+      }
+      archive.updatedAt = Date.now();
+      await saveVaultState(state);
+      renderReader();
+    };
+
     // Wire floor controls
     card.querySelectorAll('[data-act]').forEach(btn => {
       btn.addEventListener('click', async (e) => {
@@ -2369,19 +2386,65 @@ function renderReader() {
         if (act === 'prev-swipe' || act === 'next-swipe') {
           const delta = act === 'prev-swipe' ? -1 : 1;
           const nextIdx = (swipeIdx + delta + swipes.length) % swipes.length;
-          floor.swipe_id = nextIdx;
-          floor.mes = swipes[nextIdx];
-          if (Array.isArray(floor.swipe_variables)) {
-            const nextVars = floor.swipe_variables[nextIdx];
-            if (nextVars && typeof nextVars === 'object' && !Array.isArray(nextVars) && Object.keys(nextVars).length > 0) {
-              floor.variables = JSON.parse(JSON.stringify(nextVars));
-            } else {
-              delete floor.variables;
+          await applySwipeIndex(nextIdx);
+        } else if (act === 'jump-swipe') {
+          if (btn.parentElement && btn.parentElement.querySelector('.swipe-jump-input')) return;
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.inputMode = 'numeric';
+          input.min = '1';
+          input.max = String(swipes.length);
+          input.value = String(swipeIdx + 1);
+          input.className = 'swipe-jump-input';
+          input.setAttribute('aria-label', `输入要跳转的滑动页码 1-${swipes.length}`);
+          const digits = Math.max(2, String(swipes.length).length);
+          input.style.width = `${Math.min(58, digits * 11 + 16)}px`;
+
+          let settled = false;
+          const restore = () => {
+            if (input.parentNode) input.parentNode.replaceChild(btn, input);
+          };
+          const commit = async () => {
+            if (settled) return;
+            settled = true;
+            const rawVal = input.value.trim();
+            if (!rawVal || !/^-?\d+$/.test(rawVal)) {
+              restore();
+              return;
             }
-          }
-          archive.updatedAt = Date.now();
-          await saveVaultState(state);
-          renderReader();
+            const parsed = parseInt(rawVal, 10);
+            if (!Number.isFinite(parsed)) {
+              restore();
+              return;
+            }
+            const clampedPage = Math.min(Math.max(1, parsed), swipes.length);
+            const targetIdx = clampedPage - 1;
+            if (targetIdx === swipeIdx) {
+              restore();
+              return;
+            }
+            await applySwipeIndex(targetIdx);
+          };
+
+          input.addEventListener('click', (ev) => ev.stopPropagation());
+          input.addEventListener('keydown', (ev) => {
+            ev.stopPropagation();
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              commit();
+            } else if (ev.key === 'Escape') {
+              ev.preventDefault();
+              settled = true;
+              restore();
+            }
+          });
+          input.addEventListener('blur', () => {
+            commit();
+          });
+
+          btn.parentNode.replaceChild(input, btn);
+          input.focus();
+          try { input.select(); } catch (_) {}
         } else if (act === 'copy-floor') {
           await copyFloorByNumber(idx + 1);
         } else if (act === 'view-raw') {
@@ -3378,6 +3441,18 @@ function syncRegexScopeControls() {
   }
 }
 
+function buildRegexOriginBadgeHtml(r) {
+  if (!r || r.bindType === 'character') return '';
+  if (r.sourceType === 'preset') {
+    const label = r.presetName ? `预设 · ${r.presetName}` : '预设附加';
+    return `<span class="badge badge-origin-preset" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
+  }
+  if (r.sourceType === 'global' || r.bindType !== 'character') {
+    return `<span class="badge badge-origin-global" title="全局正则">全局</span>`;
+  }
+  return '';
+}
+
 function renderRuleItemHtml(r, scopeLabel) {
   const isSurface = r.mode !== 'direct';
   const modeText = isSurface ? '表面处理 ⇄' : '直接处理 ⇄';
@@ -3385,6 +3460,7 @@ function renderRuleItemHtml(r, scopeLabel) {
   const promptOnlyBadge = isPromptOnlyRule(r)
     ? `<span class="badge badge-prompt-only" title="酒馆仅提示词（promptOnly）规则，离线阅读渲染时自动硬跳过">仅提示词·阅读跳过</span>`
     : '';
+  const originBadge = buildRegexOriginBadgeHtml(r);
   return `
     <div class="rule-item ${r.enabled ? '' : 'disabled'}" data-rule-id="${escapeHtml(r.id)}">
       <div class="rule-row-top">
@@ -3413,6 +3489,7 @@ function renderRuleItemHtml(r, scopeLabel) {
             data-ract="cycle-scope"
             title="点击切换生效楼层范围"
           >${escapeHtml(scopeText)}</button>
+          ${originBadge}
           ${promptOnlyBadge}
           ${r.source === 'imported' ? `<span class="badge" style="color:var(--accent); font-size:10.5px;">导入</span>` : ''}
         </div>
@@ -3852,8 +3929,13 @@ function openRegexEditModal(existingRule = null) {
           const bindType = $('m-rx-bind').value === 'character' ? 'character' : 'global';
           const characterId = bindType === 'character' ? ($('m-rx-char').value || state.characters[0]?.id || null) : null;
           const groupId = $('m-rx-group').value || null;
+          const targetGroupObj = groupId ? (state.regexGroups || []).find(g => g.id === groupId) : null;
+          const resolvedGroupName = targetGroupObj ? targetGroupObj.name : '';
 
           const scope = $('m-rx-scope').value;
+          const resolvedSourceType = bindType === 'character'
+            ? 'local'
+            : (r.sourceType === 'preset' ? 'preset' : 'global');
           const updated = {
             id: r.id,
             name: $('m-rx-name').value.trim() || '未命名正则',
@@ -3865,19 +3947,30 @@ function openRegexEditModal(existingRule = null) {
             placement: scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2],
             promptOnly: Boolean(r.promptOnly),
             markdownOnly: Boolean(r.markdownOnly),
+            substituteRegex: r.substituteRegex ?? 0,
+            minDepth: r.minDepth ?? null,
+            maxDepth: r.maxDepth ?? null,
             enabled: r.enabled,
             bindType,
             characterId,
             groupId,
+            group: resolvedGroupName,
+            sourceType: resolvedSourceType,
             source: r.source || 'manual',
             order: typeof r.order === 'number' ? r.order : state.regexRules.length,
           };
+          if (r.presetName && resolvedSourceType === 'preset') updated.presetName = r.presetName;
+          if (r.originGroup) updated.originGroup = r.originGroup;
 
           if (existingRule) {
             const idx = state.regexRules.findIndex(x => x.id === r.id);
             if (idx !== -1) state.regexRules[idx] = updated;
           } else {
             state.regexRules.push(updated);
+          }
+
+          if (bindType !== 'character') {
+            recordRegexGroupLocation(state, updated, resolvedGroupName);
           }
 
           await saveVaultState(state);
@@ -3972,6 +4065,7 @@ function buildConfigOnlyBackupObject() {
     settings: state.settings,
     regexGroups: state.regexGroups,
     regexRules: state.regexRules,
+    regex_group_locations: state.regex_group_locations || {},
     cssThemes: state.cssThemes,
   };
 }

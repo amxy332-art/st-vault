@@ -617,13 +617,68 @@ export function mergeGlobalRegexRules(state, incomingRules = []) {
   return added;
 }
 
+export function getRegexRuleFingerprint(rule) {
+  if (!rule || typeof rule !== 'object') return '';
+  const id = typeof rule.id === 'string' && rule.id.trim() ? rule.id.trim() : '';
+  if (id) return id;
+  const name = String(rule.name || rule.scriptName || rule.script_name || '').trim();
+  const find = String(rule.findRegex || rule.find_regex || '').trim();
+  if (!name && !find) return '';
+  return `${name}::${find}`;
+}
+
+function getRegexNameFindFingerprint(rule) {
+  const name = String(rule?.name || rule?.scriptName || rule?.script_name || '').trim();
+  const find = String(rule?.findRegex || rule?.find_regex || '').trim();
+  if (!name && !find) return '';
+  return `${name}::${find}`;
+}
+
+function ensureRegexGroupLocationsMap(state) {
+  if (!state || typeof state !== 'object') return {};
+  if (!state.regex_group_locations || typeof state.regex_group_locations !== 'object' || Array.isArray(state.regex_group_locations)) {
+    state.regex_group_locations = {};
+  }
+  return state.regex_group_locations;
+}
+
+export function lookupRememberedRegexGroup(state, rule) {
+  const map = state?.regex_group_locations;
+  if (!map || typeof map !== 'object' || !rule) return '';
+  const id = typeof rule.id === 'string' && rule.id.trim() ? rule.id.trim() : '';
+  if (id && typeof map[id] === 'string' && map[id].trim()) {
+    return map[id].trim();
+  }
+  const nf = getRegexNameFindFingerprint(rule);
+  if (nf && typeof map[nf] === 'string' && map[nf].trim()) {
+    return map[nf].trim();
+  }
+  return '';
+}
+
+export function recordRegexGroupLocation(state, rule, groupName) {
+  if (!state || !rule) return '';
+  const map = ensureRegexGroupLocationsMap(state);
+  const cleanGroup = String(groupName || '').trim();
+  const id = typeof rule.id === 'string' && rule.id.trim() ? rule.id.trim() : '';
+  const nf = getRegexNameFindFingerprint(rule);
+  if (cleanGroup) {
+    if (id) map[id] = cleanGroup;
+    if (nf) map[nf] = cleanGroup;
+  } else {
+    if (id) delete map[id];
+    if (nf) delete map[nf];
+  }
+  return cleanGroup;
+}
+
 /**
  * Deduplicate and merge active `global_regexes` carried by imported/pushed `.stbox.json`
  * into the App's Global Regex store (`bindType: 'global'`).
  * - Strictly skips `promptOnly === true && markdownOnly !== true` (and explicitly disabled rules).
  * - Deduplication key priority: 1) `id`  2) `scriptName + findRegex`.
- * - Existing rule: updates its rule body in place without duplicating.
- * - New rule: inserted enabled by default and persisted with full backup support.
+ * - Preserves `sourceType` ('global'|'preset'), `presetName`, `originGroup`, and `group`.
+ * - Checks `state.regex_group_locations` so moved rules keep their remembered group on re-sync.
  */
 export function syncActiveGlobalRegexRules(state, incomingRules = []) {
   if (!state || !Array.isArray(incomingRules) || incomingRules.length === 0) {
@@ -632,6 +687,7 @@ export function syncActiveGlobalRegexRules(state, incomingRules = []) {
   if (!Array.isArray(state.regexRules)) {
     state.regexRules = [];
   }
+  ensureRegexGroupLocationsMap(state);
 
   const normalized = normalizeImportedRegexRules(incomingRules, {
     bindType: 'global',
@@ -649,6 +705,15 @@ export function syncActiveGlobalRegexRules(state, incomingRules = []) {
     byNameFind.set(nameFindKey(existing.name, existing.findRegex), existing);
   }
 
+  const resolveDefaultGroupName = (rule) => {
+    const imported = String(rule.importGroup || rule.groupName || '').trim();
+    if (imported) return imported;
+    if (rule.sourceType === 'preset') {
+      return rule.presetName ? `预设 · ${rule.presetName}` : '预设附加';
+    }
+    return '全局正则';
+  };
+
   let added = 0;
   let updated = 0;
 
@@ -658,19 +723,13 @@ export function syncActiveGlobalRegexRules(state, incomingRules = []) {
     if (isPromptOnlyRule(rule)) continue;
     if (!rule.enabled) continue;
 
-    const targetGroupName = rule.groupName || rule.presetName || '';
-    let resolvedGroupId = rule.groupId || null;
-    if (targetGroupName) {
-      const grp = createRegexGroup(state, {
-        name: targetGroupName,
-        bindType: 'global',
-        characterId: null,
-      });
-      if (grp) resolvedGroupId = grp.id;
-    }
+    const sourceType = rule.sourceType === 'preset' ? 'preset' : 'global';
+    const presetName = sourceType === 'preset' ? String(rule.presetName || '').trim() : '';
+    const initialGroupName = resolveDefaultGroupName({ ...rule, sourceType, presetName });
+    const rememberedGroupName = lookupRememberedRegexGroup(state, rule);
 
     delete rule.groupName;
-    delete rule.presetName;
+    delete rule.importGroup;
     delete rule.importOrigin;
 
     const idKey = rule.id ? String(rule.id) : '';
@@ -689,23 +748,64 @@ export function syncActiveGlobalRegexRules(state, incomingRules = []) {
       existing.substituteRegex = rule.substituteRegex ?? 0;
       existing.minDepth = rule.minDepth ?? null;
       existing.maxDepth = rule.maxDepth ?? null;
-      if (!existing.groupId && resolvedGroupId) {
-        existing.groupId = resolvedGroupId;
+      existing.sourceType = sourceType;
+      if (presetName) existing.presetName = presetName;
+      else if (sourceType === 'global') delete existing.presetName;
+      if (!existing.originGroup) existing.originGroup = initialGroupName;
+
+      // Strictly preserve existing group placement; only apply remembered group if currently ungrouped
+      if (!existing.groupId && rememberedGroupName) {
+        const grp = createRegexGroup(state, {
+          name: rememberedGroupName,
+          bindType: 'global',
+          characterId: null,
+        });
+        if (grp) {
+          existing.groupId = grp.id;
+          existing.group = grp.name;
+        }
+      } else if (existing.groupId) {
+        const currentGrp = (state.regexGroups || []).find(g => g.id === existing.groupId);
+        if (currentGrp) existing.group = currentGrp.name;
       }
+
       if (existing.id) byId.set(String(existing.id), existing);
       byNameFind.set(nameFindKey(existing.name, existing.findRegex), existing);
       updated++;
       continue;
     }
 
+    const targetGroupName = rememberedGroupName || initialGroupName;
+    let resolvedGroupId = rule.groupId || null;
+    let resolvedGroupName = '';
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'global',
+        characterId: null,
+      });
+      if (grp) {
+        resolvedGroupId = grp.id;
+        resolvedGroupName = grp.name;
+      }
+    }
+
     rule.bindType = 'global';
     rule.characterId = null;
     rule.groupId = resolvedGroupId;
+    rule.group = resolvedGroupName;
+    rule.originGroup = rule.originGroup || initialGroupName;
+    rule.sourceType = sourceType;
+    if (presetName) rule.presetName = presetName;
+    else delete rule.presetName;
     rule.enabled = true;
     rule.mode = rule.mode === 'direct' ? 'direct' : 'surface';
     rule.source = 'imported';
     rule.order = state.regexRules.length;
     state.regexRules.push(rule);
+    if (resolvedGroupName) {
+      recordRegexGroupLocation(state, rule, resolvedGroupName);
+    }
     if (idKey) byId.set(idKey, rule);
     byNameFind.set(nfKey, rule);
     added++;
@@ -743,6 +843,14 @@ export function renameRegexGroup(state, groupId, newName) {
   const g = state.regexGroups.find(x => x.id === groupId);
   if (!g) return false;
   g.name = clean;
+  for (const r of state.regexRules || []) {
+    if (r.groupId === groupId) {
+      r.group = clean;
+      if (r.bindType !== 'character') {
+        recordRegexGroupLocation(state, r, clean);
+      }
+    }
+  }
   return true;
 }
 
@@ -753,6 +861,10 @@ export function deleteRegexGroup(state, groupId) {
   for (const r of state.regexRules) {
     if (r.groupId === groupId) {
       r.groupId = null;
+      r.group = '';
+      if (r.bindType !== 'character') {
+        recordRegexGroupLocation(state, r, '');
+      }
     }
   }
   state.regexGroups = state.regexGroups.filter(g => g.id !== groupId);
@@ -787,7 +899,15 @@ function normalizeRegexRuleItem(rule, idx, validCharIds, validGroupIds) {
     : (scope === 'user' ? [1] : scope === 'ai' ? [2] : [1, 2]);
   const isPromptOnlyOnly = promptOnly === true && markdownOnly !== true;
 
-  return {
+  const rawSourceType = rule.sourceType;
+  const sourceType = rawSourceType === 'preset'
+    ? 'preset'
+    : (rawSourceType === 'local' || bindType === 'character' ? 'local' : 'global');
+  const presetName = typeof rule.presetName === 'string' && rule.presetName.trim() ? rule.presetName.trim() : '';
+  const originGroup = typeof rule.originGroup === 'string' && rule.originGroup.trim() ? rule.originGroup.trim() : '';
+  const group = typeof rule.group === 'string' && rule.group.trim() ? rule.group.trim() : '';
+
+  const normalized = {
     id: rule.id || genId('rx'),
     name: String(rule.name || rule.scriptName || rule.script_name || '未命名正则'),
     findRegex: String(rule.findRegex),
@@ -809,9 +929,14 @@ function normalizeRegexRuleItem(rule, idx, validCharIds, validGroupIds) {
     bindType,
     characterId,
     groupId,
+    sourceType,
     source: rule.source === 'imported' ? 'imported' : 'manual',
     order: typeof rule.order === 'number' ? rule.order : idx,
   };
+  if (presetName) normalized.presetName = presetName;
+  if (originGroup) normalized.originGroup = originGroup;
+  if (group) normalized.group = group;
+  return normalized;
 }
 
 export function migrateV1ToV2(raw) {
@@ -939,6 +1064,16 @@ export function normalizeVaultState(raw) {
     .filter(c => c && typeof c === 'object')
     .map(normalizeCharacter);
 
+  const rawLocations = (raw.regex_group_locations && typeof raw.regex_group_locations === 'object' && !Array.isArray(raw.regex_group_locations))
+    ? raw.regex_group_locations
+    : {};
+  const regex_group_locations = {};
+  for (const [k, v] of Object.entries(rawLocations)) {
+    if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+      regex_group_locations[k.trim()] = v.trim();
+    }
+  }
+
   const state = {
     type: 'st_vault_full_backup',
     version: 2,
@@ -948,6 +1083,7 @@ export function normalizeVaultState(raw) {
     archives: [],
     regexGroups: [],
     regexRules: [],
+    regex_group_locations,
     cssThemes,
   };
 
@@ -1723,7 +1859,13 @@ export function mergeVaultStates(current, incomingRaw) {
     merged.archives = Array.from(archMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   }
 
-  // 6. Merge lightweight Appearance Presets (reference IDs only, no binaries)
+  // 6. Merge regex_group_locations memory table
+  merged.regex_group_locations = {
+    ...(merged.regex_group_locations || {}),
+    ...(incoming.regex_group_locations || {}),
+  };
+
+  // 7. Merge lightweight Appearance Presets (reference IDs only, no binaries)
   const presetMap = new Map((merged.settings?.appearancePresets || []).map(p => [p.id, p]));
   for (const incPreset of (incoming.settings?.appearancePresets || [])) {
     presetMap.set(incPreset.id, incPreset);
@@ -1765,6 +1907,9 @@ export function replaceVaultStates(current, incomingRaw) {
     const incomingGlobalGroups = Array.isArray(incomingRaw.regexGroups)
       ? incomingRaw.regexGroups.filter(g => g.bindType !== 'character')
       : base.regexGroups.filter(g => g.bindType !== 'character');
+    const nextLocations = (incomingRaw.regex_group_locations && typeof incomingRaw.regex_group_locations === 'object')
+      ? incomingRaw.regex_group_locations
+      : base.regex_group_locations;
 
     return normalizeVaultState({
       ...base,
@@ -1773,6 +1918,7 @@ export function replaceVaultStates(current, incomingRaw) {
       cssThemes: nextCss,
       regexGroups: [...incomingGlobalGroups, ...existingCharGroups],
       regexRules: [...incomingGlobalRules, ...existingCharRules],
+      regex_group_locations: nextLocations,
     });
   }
   return normalizeVaultState(incomingRaw);

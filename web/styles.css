@@ -1037,6 +1037,67 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   line-height: 1;
 }
 
+.swipe-jump-trigger {
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.swipe-jump-trigger:hover,
+.swipe-jump-trigger:active {
+  background: var(--accent-soft, rgba(184, 107, 66, 0.14));
+  color: var(--accent);
+}
+
+.swipe-jump-input {
+  width: 40px;
+  min-width: 34px;
+  padding: 0 3px;
+  margin: 0;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  outline: none;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.swipe-jump-input::-webkit-outer-spin-button,
+.swipe-jump-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.badge-origin-global {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  background: rgba(128, 138, 152, 0.12);
+  border-color: rgba(128, 138, 152, 0.28);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-origin-preset {
+  font-size: 10.5px;
+  color: var(--accent);
+  background: var(--accent-soft, rgba(184, 107, 66, 0.12));
+  border-color: rgba(184, 107, 66, 0.3);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .icon-btn {
   background: transparent;
   border: none;
