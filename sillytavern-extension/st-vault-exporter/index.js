@@ -272,13 +272,9 @@
   }
 
   /**
-   * Active Preset Regex Collector:
-   * Inspects SillyTavern's active Preset / Prompt Manager / Scoped Preset Regex locations
-   * without touching SillyTavern global regex (`ctx.extensionSettings.regex`).
+   * Collect raw regex script objects from SillyTavern's active Preset / Prompt Manager locations.
    */
-  function collectActivePresetRegex(ctx) {
-    const detectedName = resolveActivePresetName(ctx);
-    const presetGroup = detectedName || '当前预设';
+  function collectRawActivePresetRegexScripts(ctx, detectedName) {
     const rawCandidates = [];
 
     const pushIfArray = (arr) => {
@@ -334,6 +330,19 @@
       console.warn('[ST Vault] Failed to read active preset regex:', e);
     }
 
+    return rawCandidates;
+  }
+
+  /**
+   * Active Preset Regex Collector:
+   * Inspects SillyTavern's active Preset / Prompt Manager / Scoped Preset Regex locations
+   * without touching SillyTavern global regex (`ctx.extensionSettings.regex`).
+   */
+  function collectActivePresetRegex(ctx) {
+    const detectedName = resolveActivePresetName(ctx);
+    const presetGroup = detectedName || '当前预设';
+    const rawCandidates = collectRawActivePresetRegexScripts(ctx, detectedName);
+
     const seen = new Set();
     const scripts = [];
     for (const raw of rawCandidates) {
@@ -357,6 +366,125 @@
       hasPresetName: Boolean(detectedName),
       scripts,
     };
+  }
+
+  /**
+   * Normalize a single global/preset regex rule while preserving all original SillyTavern fields
+   * and filtering to active rules used for display rendering:
+   * `!rule.disabled && !(rule.promptOnly === true && rule.markdownOnly !== true)`.
+   */
+  function normalizeGlobalRegexRule(r) {
+    if (!r || typeof r !== 'object') return null;
+
+    const findRegex = r.findRegex ?? r.find_regex;
+    if (typeof findRegex !== 'string' || !findRegex) return null;
+
+    const disabled = r.disabled !== undefined
+      ? Boolean(r.disabled)
+      : (r.enabled !== undefined ? !Boolean(r.enabled) : false);
+
+    let markdownOnly;
+    let promptOnly;
+    if (
+      r.markdownOnly !== undefined ||
+      r.markdown_only !== undefined ||
+      r.promptOnly !== undefined ||
+      r.prompt_only !== undefined
+    ) {
+      markdownOnly = Boolean(r.markdownOnly ?? r.markdown_only ?? false);
+      promptOnly = Boolean(r.promptOnly ?? r.prompt_only ?? false);
+    } else if (r.destination && typeof r.destination === 'object') {
+      const disp = Boolean(r.destination.display);
+      const prm = Boolean(r.destination.prompt);
+      markdownOnly = disp && !prm;
+      promptOnly = prm && !disp;
+    } else {
+      markdownOnly = false;
+      promptOnly = false;
+    }
+
+    if (disabled) return null;
+    if (promptOnly === true && markdownOnly !== true) return null;
+
+    let placement;
+    if (Array.isArray(r.placement)) {
+      placement = [...r.placement];
+    } else if (r.source && typeof r.source === 'object') {
+      placement = [];
+      if (r.source.user_input) placement.push(1);
+      if (r.source.ai_output) placement.push(2);
+      if (r.source.slash_command) placement.push(3);
+      if (r.source.world_info) placement.push(5);
+      if (placement.length === 0) placement = [2];
+    } else {
+      placement = [2];
+    }
+
+    const trimStrings = Array.isArray(r.trimStrings)
+      ? [...r.trimStrings]
+      : (Array.isArray(r.trim_strings) ? [...r.trim_strings] : []);
+
+    return {
+      id: r.id ?? '',
+      scriptName: r.scriptName ?? r.script_name ?? '',
+      findRegex,
+      replaceString: r.replaceString ?? r.replace_string ?? '',
+      trimStrings,
+      placement,
+      disabled,
+      markdownOnly,
+      promptOnly,
+      substituteRegex: r.substituteRegex ?? r.substitute_regex ?? 0,
+      minDepth: r.minDepth ?? r.min_depth ?? null,
+      maxDepth: r.maxDepth ?? r.max_depth ?? null,
+    };
+  }
+
+  /**
+   * Collect currently active display-rendering global regexes from `ctx.extensionSettings.regex`,
+   * merged and deduplicated with any active display-rendering regexes carried by the active preset.
+   */
+  function collectActiveGlobalRegexes(ctx) {
+    const rawCandidates = [];
+
+    try {
+      const globalList = ctx?.extensionSettings?.regex;
+      if (Array.isArray(globalList)) {
+        rawCandidates.push(...globalList);
+      } else if (typeof window !== 'undefined' && typeof window.TavernHelper?.getTavernRegexes === 'function') {
+        try {
+          const thGlobal = window.TavernHelper.getTavernRegexes({ scope: 'global', enable_state: 'enabled' });
+          if (Array.isArray(thGlobal)) rawCandidates.push(...thGlobal);
+        } catch (_) {}
+      }
+
+      const detectedPresetName = resolveActivePresetName(ctx);
+      const presetRaw = collectRawActivePresetRegexScripts(ctx, detectedPresetName);
+      if (presetRaw.length > 0) {
+        rawCandidates.push(...presetRaw);
+      }
+    } catch (e) {
+      console.warn('[ST Vault] Failed to read active global regexes:', e);
+    }
+
+    const seenIds = new Set();
+    const seenSigs = new Set();
+    const result = [];
+
+    for (const raw of rawCandidates) {
+      const rule = normalizeGlobalRegexRule(raw);
+      if (!rule) continue;
+
+      if (rule.id && seenIds.has(rule.id)) continue;
+      const sig = `${rule.scriptName}\0${rule.findRegex}\0${rule.replaceString}\0${JSON.stringify(rule.placement)}\0${JSON.stringify(rule.trimStrings)}\0${rule.markdownOnly}\0${rule.promptOnly}\0${rule.substituteRegex}\0${rule.minDepth}\0${rule.maxDepth}`;
+      if (seenSigs.has(sig)) continue;
+
+      if (rule.id) seenIds.add(rule.id);
+      seenSigs.add(sig);
+      result.push(rule);
+    }
+
+    return result;
   }
 
   function makeFloorSnippet(mes) {
@@ -492,6 +620,33 @@
   }
 
   /**
+   * Extract full swipe-indexed MVU / TavernHelper variable array from msg.variables.
+   * Aligns 1:1 with exported `swipes` indices so switching or deleting individual swipes
+   * in ST Vault never shifts MVU state across pages. Returns undefined if absent or all empty.
+   */
+  function extractSwipeVariablesSnapshot(msg, swipesLength) {
+    const rawVars = msg?.variables;
+    if (!Array.isArray(rawVars) || rawVars.length === 0) return undefined;
+
+    const targetLen = Math.max(
+      rawVars.length,
+      typeof swipesLength === 'number' && Number.isInteger(swipesLength) && swipesLength > 0
+        ? swipesLength
+        : 0
+    );
+
+    let hasNonEmpty = false;
+    const clonedArray = new Array(targetLen);
+    for (let i = 0; i < targetLen; i++) {
+      const cloned = i < rawVars.length ? cloneJsonSafe(rawVars[i]) : null;
+      if (cloned) hasNonEmpty = true;
+      clonedArray[i] = cloned;
+    }
+
+    return hasNonEmpty ? clonedArray : undefined;
+  }
+
+  /**
    * Extract chat-level MVU / TavernHelper variable snapshot from context.chatMetadata.variables.
    */
   function extractChatVariablesSnapshot(ctx) {
@@ -542,19 +697,24 @@
       const swipeId = typeof m.swipe_id === 'number' && Number.isInteger(m.swipe_id) && m.swipe_id >= 0
         ? m.swipe_id
         : 0;
+      const swipes = Array.isArray(m.swipes) && m.swipes.length > 0 ? m.swipes : [m.mes || ''];
       const msgVariables = extractMessageVariablesSnapshot(m, swipeId);
+      const swipeVariables = extractSwipeVariablesSnapshot(m, swipes.length);
       const exportedMsg = {
         floorIndex: idx + 1,
         name: m.name || (m.is_user ? userName : charName),
         is_user: Boolean(m.is_user),
         send_date: m.send_date || '',
         swipe_id: swipeId,
-        swipes: Array.isArray(m.swipes) && m.swipes.length > 0 ? m.swipes : [m.mes || ''],
+        swipes,
         mes: m.mes || '',
         extra: m.extra && m.extra.reasoning ? { reasoning: m.extra.reasoning } : undefined,
       };
       if (msgVariables) {
         exportedMsg.variables = msgVariables;
+      }
+      if (swipeVariables) {
+        exportedMsg.swipe_variables = swipeVariables;
       }
       return exportedMsg;
     });
@@ -563,6 +723,7 @@
       [...(selectedRegexList || []), ...(selectedPresetRegexList || [])],
       charName
     );
+    const globalRegexes = collectActiveGlobalRegexes(ctx);
     const chatVariables = extractChatVariablesSnapshot(ctx);
 
     const payload = {
@@ -579,6 +740,7 @@
       selectedFloors,
       messages,
       characterRegex: mergedRegex,
+      global_regexes: globalRegexes,
       activePresetName: activePresetName || undefined,
     };
 
@@ -630,9 +792,11 @@
       const groupLabel = payload.targetGroup || '默认分组';
       const charRxCount = payload.characterRegex.filter(r => r.source !== 'preset').length;
       const presetRxCount = payload.characterRegex.filter(r => r.source === 'preset').length;
-      const rxSummary = presetRxCount > 0
+      const globalRxCount = Array.isArray(payload.global_regexes) ? payload.global_regexes.length : 0;
+      const globalRxSuffix = globalRxCount > 0 ? `，全局正则 ${globalRxCount} 条` : '';
+      const rxSummary = (presetRxCount > 0
         ? `正则 ${payload.characterRegex.length} 条（角色 ${charRxCount} + 预设 ${presetRxCount}）`
-        : `角色局部正则 ${charRxCount} 条`;
+        : `角色局部正则 ${charRxCount} 条`) + globalRxSuffix;
 
       if (forceFileDownload) {
         const fname = triggerFileDownload(payload);
