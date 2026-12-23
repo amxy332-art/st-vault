@@ -5,7 +5,7 @@
    ========================================================================== */
 
 import { DEFAULT_REGEX_RULES, DEFAULT_CSS_THEMES, createSampleArchive } from './presets.js';
-import { normalizeImportedRegexRules } from './engine.js';
+import { normalizeImportedRegexRules, isPromptOnlyRule } from './engine.js';
 
 export const DEFAULT_GROUP_NAME = '默认分组';
 
@@ -40,6 +40,44 @@ function cloneVariablesObject(val) {
   }
 }
 
+function cloneSwipeVariablesArray(rawArr, swipesLength = 0) {
+  if (!Array.isArray(rawArr) || rawArr.length === 0) return null;
+  const targetLen = Math.max(
+    rawArr.length,
+    typeof swipesLength === 'number' && Number.isInteger(swipesLength) && swipesLength > 0 ? swipesLength : 0
+  );
+  let hasNonEmpty = false;
+  const out = new Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const cloned = i < rawArr.length ? cloneVariablesObject(rawArr[i]) : null;
+    if (cloned) hasNonEmpty = true;
+    out[i] = cloned;
+  }
+  return hasNonEmpty ? out : null;
+}
+
+function cloneSwipeInfoArray(rawInfo, swipesLength = 0) {
+  if (!Array.isArray(rawInfo) || rawInfo.length === 0) return null;
+  const targetLen = Math.max(
+    rawInfo.length,
+    typeof swipesLength === 'number' && Number.isInteger(swipesLength) && swipesLength > 0 ? swipesLength : 0
+  );
+  const out = new Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const entry = i < rawInfo.length ? rawInfo[i] : null;
+    if (entry && typeof entry === 'object') {
+      try {
+        out[i] = JSON.parse(JSON.stringify(entry));
+      } catch (_) {
+        out[i] = null;
+      }
+    } else {
+      out[i] = entry ?? null;
+    }
+  }
+  return out;
+}
+
 function resolveMessageVariables(rawVars, swipeId = 0) {
   if (!rawVars || typeof rawVars !== 'object') return null;
   if (Array.isArray(rawVars)) {
@@ -53,6 +91,69 @@ function resolveMessageVariables(rawVars, swipeId = 0) {
     return null;
   }
   return cloneVariablesObject(rawVars);
+}
+
+/**
+ * Resolve active MVU variables for a floor at its current swipe_id:
+ * Priority: swipe_variables[swipe_id] -> variables -> chat_variables.
+ */
+export function resolveActiveFloorVariables(floor, chatVariables = null) {
+  if (floor && typeof floor === 'object') {
+    const swipesLen = Array.isArray(floor.swipes) ? floor.swipes.length : 0;
+    const rawIdx = typeof floor.swipe_id === 'number' && Number.isInteger(floor.swipe_id) ? floor.swipe_id : 0;
+    const swipeIdx = swipesLen > 0 ? Math.min(Math.max(0, rawIdx), swipesLen - 1) : Math.max(0, rawIdx);
+    if (Array.isArray(floor.swipe_variables)) {
+      const fromSwipe = cloneVariablesObject(floor.swipe_variables[swipeIdx]);
+      if (fromSwipe) return fromSwipe;
+    }
+    const fromFloor = cloneVariablesObject(floor.variables);
+    if (fromFloor) return fromFloor;
+  }
+  return cloneVariablesObject(chatVariables);
+}
+
+/**
+ * Remove a single swipe page from a multi-swipe floor while keeping `swipe_info`,
+ * `swipe_variables`, `swipe_id`, `mes`, and active `variables` strictly synchronized.
+ */
+export function deleteFloorSwipeAt(floor, targetSwipeIdx = null) {
+  if (!floor || !Array.isArray(floor.swipes) || floor.swipes.length <= 1) {
+    return null;
+  }
+  const oldLen = floor.swipes.length;
+  const oldIdx = (typeof targetSwipeIdx === 'number' && Number.isInteger(targetSwipeIdx))
+    ? Math.min(Math.max(0, targetSwipeIdx), oldLen - 1)
+    : Math.min(Math.max(0, Number(floor.swipe_id) || 0), oldLen - 1);
+
+  floor.swipes.splice(oldIdx, 1);
+
+  if (Array.isArray(floor.swipe_info) && floor.swipe_info.length === oldLen) {
+    floor.swipe_info.splice(oldIdx, 1);
+  }
+  if (Array.isArray(floor.swipe_variables) && floor.swipe_variables.length === oldLen) {
+    floor.swipe_variables.splice(oldIdx, 1);
+  } else if (Array.isArray(floor.swipe_variables) && oldIdx < floor.swipe_variables.length) {
+    floor.swipe_variables.splice(oldIdx, 1);
+  }
+
+  const nextIdx = Math.min(oldIdx, floor.swipes.length - 1);
+  floor.swipe_id = nextIdx;
+  floor.mes = floor.swipes[nextIdx] ?? '';
+
+  if (Array.isArray(floor.swipe_variables)) {
+    const nextVars = cloneVariablesObject(floor.swipe_variables[nextIdx]);
+    if (nextVars) {
+      floor.variables = nextVars;
+    } else {
+      delete floor.variables;
+    }
+  }
+
+  return {
+    removedIndex: oldIdx,
+    nextSwipeId: nextIdx,
+    remainingSwipes: floor.swipes.length,
+  };
 }
 
 function createDefaultGroup(charId) {
@@ -516,6 +617,103 @@ export function mergeGlobalRegexRules(state, incomingRules = []) {
   return added;
 }
 
+/**
+ * Deduplicate and merge active `global_regexes` carried by imported/pushed `.stbox.json`
+ * into the App's Global Regex store (`bindType: 'global'`).
+ * - Strictly skips `promptOnly === true && markdownOnly !== true` (and explicitly disabled rules).
+ * - Deduplication key priority: 1) `id`  2) `scriptName + findRegex`.
+ * - Existing rule: updates its rule body in place without duplicating.
+ * - New rule: inserted enabled by default and persisted with full backup support.
+ */
+export function syncActiveGlobalRegexRules(state, incomingRules = []) {
+  if (!state || !Array.isArray(incomingRules) || incomingRules.length === 0) {
+    return { synced: 0, added: 0, updated: 0 };
+  }
+  if (!Array.isArray(state.regexRules)) {
+    state.regexRules = [];
+  }
+
+  const normalized = normalizeImportedRegexRules(incomingRules, {
+    bindType: 'global',
+    characterId: null,
+    groupId: null,
+    source: 'imported',
+  });
+
+  const nameFindKey = (name, findRegex) => `${normKey(name)}||${String(findRegex || '')}`;
+  const byId = new Map();
+  const byNameFind = new Map();
+  for (const existing of state.regexRules) {
+    if (!existing || existing.bindType === 'character') continue;
+    if (existing.id) byId.set(String(existing.id), existing);
+    byNameFind.set(nameFindKey(existing.name, existing.findRegex), existing);
+  }
+
+  let added = 0;
+  let updated = 0;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const rule = normalized[i];
+    if (!rule || !rule.findRegex) continue;
+    if (isPromptOnlyRule(rule)) continue;
+    if (!rule.enabled) continue;
+
+    const targetGroupName = rule.groupName || rule.presetName || '';
+    let resolvedGroupId = rule.groupId || null;
+    if (targetGroupName) {
+      const grp = createRegexGroup(state, {
+        name: targetGroupName,
+        bindType: 'global',
+        characterId: null,
+      });
+      if (grp) resolvedGroupId = grp.id;
+    }
+
+    delete rule.groupName;
+    delete rule.presetName;
+    delete rule.importOrigin;
+
+    const idKey = rule.id ? String(rule.id) : '';
+    const nfKey = nameFindKey(rule.name, rule.findRegex);
+    const existing = (idKey && byId.get(idKey)) || byNameFind.get(nfKey) || null;
+
+    if (existing) {
+      existing.name = rule.name;
+      existing.findRegex = rule.findRegex;
+      existing.replaceString = rule.replaceString;
+      existing.trimStrings = Array.isArray(rule.trimStrings) ? [...rule.trimStrings] : [];
+      existing.scope = rule.scope;
+      existing.placement = Array.isArray(rule.placement) && rule.placement.length > 0 ? [...rule.placement] : [2];
+      existing.promptOnly = Boolean(rule.promptOnly);
+      existing.markdownOnly = Boolean(rule.markdownOnly);
+      existing.substituteRegex = rule.substituteRegex ?? 0;
+      existing.minDepth = rule.minDepth ?? null;
+      existing.maxDepth = rule.maxDepth ?? null;
+      if (!existing.groupId && resolvedGroupId) {
+        existing.groupId = resolvedGroupId;
+      }
+      if (existing.id) byId.set(String(existing.id), existing);
+      byNameFind.set(nameFindKey(existing.name, existing.findRegex), existing);
+      updated++;
+      continue;
+    }
+
+    rule.bindType = 'global';
+    rule.characterId = null;
+    rule.groupId = resolvedGroupId;
+    rule.enabled = true;
+    rule.mode = rule.mode === 'direct' ? 'direct' : 'surface';
+    rule.source = 'imported';
+    rule.order = state.regexRules.length;
+    state.regexRules.push(rule);
+    if (idKey) byId.set(idKey, rule);
+    byNameFind.set(nfKey, rule);
+    added++;
+  }
+
+  return { synced: added + updated, added, updated };
+}
+
 export function createRegexGroup(state, { name, bindType = 'global', characterId = null, enabled = true }) {
   const clean = String(name || '').trim();
   if (!clean) return null;
@@ -602,6 +800,9 @@ function normalizeRegexRuleItem(rule, idx, validCharIds, validGroupIds) {
     placement,
     promptOnly,
     markdownOnly,
+    substituteRegex: rule.substituteRegex ?? rule.substitute_regex ?? 0,
+    minDepth: rule.minDepth ?? rule.min_depth ?? null,
+    maxDepth: rule.maxDepth ?? rule.max_depth ?? null,
     enabled: isPromptOnlyOnly
       ? false
       : (rule.enabled !== undefined ? Boolean(rule.enabled) : !Boolean(rule.disabled)),
@@ -1223,7 +1424,18 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
     swipes,
     mes: swipes[swipeId] ?? baseText,
   };
-  const msgVars = resolveMessageVariables(msg.variables, swipeId);
+  const swipeInfo = cloneSwipeInfoArray(msg.swipe_info, swipes.length);
+  if (swipeInfo) {
+    floorObj.swipe_info = swipeInfo;
+  }
+  const swipeVars = cloneSwipeVariablesArray(
+    Array.isArray(msg.swipe_variables) ? msg.swipe_variables : (Array.isArray(msg.variables) ? msg.variables : null),
+    swipes.length
+  );
+  if (swipeVars) {
+    floorObj.swipe_variables = swipeVars;
+  }
+  const msgVars = (swipeVars && cloneVariablesObject(swipeVars[swipeId])) || resolveMessageVariables(msg.variables, swipeId);
   if (msgVars) {
     floorObj.variables = msgVars;
   }
@@ -1232,7 +1444,7 @@ function normalizeFloor(msg, index, fallbackChar, fallbackUser) {
 
 /**
  * Parse incoming file or HTTP push payload into a normalized import bundle:
- * { archive, targetCharacter: { name, avatar }, targetGroup: string|null, importedCharacterRegex: Array }
+ * { archive, targetCharacter: { name, avatar }, targetGroup: string|null, importedCharacterRegex: Array, importedGlobalRegex: Array }
  */
 export function parseArchiveFromContent(rawContent, filename = '未命名归档', options = {}) {
   const defaultGroup = options.defaultGroup || options.defaultFolder || null;
@@ -1278,6 +1490,7 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
               group: r.group || r.groupName || r.presetName || activePresetName || '预设正则',
             } : r))
           : [];
+        const rawGlobalRegex = Array.isArray(obj.global_regexes) ? obj.global_regexes : [];
 
         const archiveObj = {
           id: genId('arch'),
@@ -1304,6 +1517,7 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
           targetGroup: targetGroup && String(targetGroup).trim() ? String(targetGroup).trim() : null,
           activePresetName,
           importedCharacterRegex: [...rawCharRegex, ...rawPresetRegex],
+          importedGlobalRegex: rawGlobalRegex,
           archive: archiveObj,
         };
       }
@@ -1357,6 +1571,7 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
         targetCharacter: { name: charName, avatar: '' },
         targetGroup: defaultGroup && defaultGroup !== DEFAULT_GROUP_NAME ? defaultGroup : null,
         importedCharacterRegex: [],
+        importedGlobalRegex: [],
         archive: archiveObj,
       };
     } catch (_) {
@@ -1369,6 +1584,7 @@ export function parseArchiveFromContent(rawContent, filename = '未命名归档'
     targetCharacter: { name: '文本记录', avatar: '' },
     targetGroup: defaultGroup && defaultGroup !== DEFAULT_GROUP_NAME ? defaultGroup : null,
     importedCharacterRegex: [],
+    importedGlobalRegex: [],
     archive: {
       id: genId('arch'),
       characterId: '',

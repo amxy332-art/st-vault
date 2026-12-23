@@ -45,6 +45,9 @@ import {
   moveArchive,
   mergeCharacterRegexRules,
   mergeGlobalRegexRules,
+  syncActiveGlobalRegexRules,
+  resolveActiveFloorVariables,
+  deleteFloorSwipeAt,
   createRegexGroup,
   renameRegexGroup,
   deleteRegexGroup,
@@ -2240,6 +2243,7 @@ function renderReader() {
   const macroCtx = {
     userName: archive.userName || 'User',
     charName: archive.charName || 'Character',
+    lastMessageId: Math.max(0, msgs.length - 1),
   };
 
   const formatFloorTimestamp = (raw) => {
@@ -2314,17 +2318,23 @@ function renderReader() {
       <div class="floor-shadow-host"></div>
     `;
 
+    const floorMacroCtx = {
+      ...macroCtx,
+      floorIdx: idx,
+    };
+
     // Process through surface regex pipeline if enabled
     const textForRender = state.settings.surfaceEnabled
       ? applyRegexPipeline(rawFloorText, allRules, {
           mode: 'surface',
           isUser: Boolean(floor.is_user),
-          macroCtx,
+          macroCtx: floorMacroCtx,
         })
       : rawFloorText;
 
-    const { html, extractedStyles, trackACards } = renderFloorMarkup(textForRender, macroCtx);
+    const { html, extractedStyles, trackACards } = renderFloorMarkup(textForRender, floorMacroCtx);
     const hostEl = card.querySelector('.floor-shadow-host');
+    const activeFloorVars = resolveActiveFloorVariables(floor, archive.chat_variables || null);
     const marks = mountShadowFloor(hostEl, {
       html,
       extractedStyles,
@@ -2339,7 +2349,9 @@ function renderReader() {
         charName: macroCtx.charName,
         floorIdx: idx,
         totalFloors: msgs.length,
-        floorVariables: floor.variables || null,
+        swipeId: swipeIdx,
+        swipeVariables: Array.isArray(floor.swipe_variables) ? floor.swipe_variables : null,
+        floorVariables: activeFloorVars,
         chatVariables: archive.chat_variables || null,
         floorMessage: rawFloorText,
         floorIsUser: Boolean(floor.is_user),
@@ -2359,6 +2371,14 @@ function renderReader() {
           const nextIdx = (swipeIdx + delta + swipes.length) % swipes.length;
           floor.swipe_id = nextIdx;
           floor.mes = swipes[nextIdx];
+          if (Array.isArray(floor.swipe_variables)) {
+            const nextVars = floor.swipe_variables[nextIdx];
+            if (nextVars && typeof nextVars === 'object' && !Array.isArray(nextVars) && Object.keys(nextVars).length > 0) {
+              floor.variables = JSON.parse(JSON.stringify(nextVars));
+            } else {
+              delete floor.variables;
+            }
+          }
           archive.updatedAt = Date.now();
           await saveVaultState(state);
           renderReader();
@@ -2367,20 +2387,63 @@ function renderReader() {
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
-          const speakerName = floor.name || (floor.is_user ? archive.userName : archive.charName) || '未命名';
-          openDangerConfirmModal({
-            title: '确认删除该楼层？',
-            message: `确认删除第 #${idx + 1} 楼（${speakerName}）吗？删除后无法恢复。`,
-            confirmLabel: '确认删除',
-            onConfirm: async () => {
-              archive.messages.splice(idx, 1);
-              archive.updatedAt = Date.now();
-              await saveVaultState(state);
-              renderArchiveList();
-              renderReader();
-              showToast(`已删除第 #${idx + 1} 楼`);
-            },
-          });
+          const speakerLabel = floor.name || (floor.is_user ? archive.userName : archive.charName) || '未命名';
+          const deleteWholeFloor = async () => {
+            archive.messages.splice(idx, 1);
+            archive.updatedAt = Date.now();
+            await saveVaultState(state);
+            renderArchiveList();
+            renderReader();
+            showToast(`已删除第 #${idx + 1} 楼`);
+          };
+
+          if (swipes.length > 1) {
+            const pageNum = swipeIdx + 1;
+            const totalPages = swipes.length;
+            openModal({
+              title: `删除第 #${idx + 1} 楼`,
+              bodyHtml: `
+                <p style="margin:0; font-size:13.5px; line-height:1.65; color:var(--text-primary);">
+                  第 #${idx + 1} 楼（${escapeHtml(speakerLabel)}）共有 <strong>${totalPages}</strong> 个滑动版本，当前位于第 <strong>${pageNum}/${totalPages}</strong> 页。请选择删除范围（删除后无法恢复）：
+                </p>
+              `,
+              footerButtons: [
+                {
+                  label: '取消',
+                  onClick: () => closeModal(),
+                },
+                {
+                  label: `仅删除当前滑动 (第 ${pageNum}/${totalPages} 页)`,
+                  className: 'btn-primary',
+                  onClick: async () => {
+                    closeModal();
+                    const res = deleteFloorSwipeAt(floor, swipeIdx);
+                    if (!res) return;
+                    archive.updatedAt = Date.now();
+                    await saveVaultState(state);
+                    renderArchiveList();
+                    renderReader();
+                    showToast(`已删除第 #${idx + 1} 楼的第 ${pageNum}/${totalPages} 页滑动`);
+                  },
+                },
+                {
+                  label: '删除整层楼',
+                  className: 'btn-danger',
+                  onClick: async () => {
+                    closeModal();
+                    await deleteWholeFloor();
+                  },
+                },
+              ],
+            });
+          } else {
+            openDangerConfirmModal({
+              title: '确认删除该楼层？',
+              message: `确认删除第 #${idx + 1} 楼（${speakerLabel}）吗？删除后无法恢复。`,
+              confirmLabel: '确认删除',
+              onConfirm: deleteWholeFloor,
+            });
+          }
         }
       });
     });
@@ -3847,6 +3910,7 @@ function updateSandboxPreview() {
   const macroCtx = {
     userName: state.settings.fallbackUserName || '旅人',
     charName: charObj?.name || '林栖',
+    lastMessageId: 0,
   };
   const rulesToRun = (bindType === 'character' && characterId
     ? [...getGlobalRegexRules(), ...getCharacterLocalRules(characterId)]
@@ -4074,7 +4138,14 @@ function updateReceiverUi() {
 }
 
 async function ingestNewArchiveObject(importBundle) {
-  const { archive, targetCharacter, targetGroup, importedCharacterRegex, activePresetName } = importBundle;
+  const {
+    archive,
+    targetCharacter,
+    targetGroup,
+    importedCharacterRegex,
+    importedGlobalRegex,
+    activePresetName,
+  } = importBundle;
   const charObj = ensureCharacter(state, targetCharacter?.name || archive.charName, targetCharacter?.avatar || '');
   const groupId = ensureCharacterGroup(charObj, targetGroup);
 
@@ -4087,6 +4158,9 @@ async function ingestNewArchiveObject(importBundle) {
     defaultGroupName: charObj.name,
     activePresetName: activePresetName || '',
   });
+
+  // Auto-sync active global_regexes from .stbox.json import or LAN push
+  const globalSync = syncActiveGlobalRegexRules(state, importedGlobalRegex || []);
 
   let autoCleaned = 0;
   if (state.settings.autoDirectOnImport) {
@@ -4101,11 +4175,17 @@ async function ingestNewArchiveObject(importBundle) {
   renderArchiveList();
   renderReader();
   renderSyncStats();
+  if (globalSync.synced > 0) {
+    renderRegexList();
+  }
 
   const groupName = getCharacterGroupName(charObj, groupId);
   const rxHint = addedRx > 0 ? `，已按分组入库 ${addedRx} 条正则` : '';
   const cleanHint = autoCleaned > 0 ? `，自动直接清洗 ${autoCleaned} 楼` : '';
   showToast(`已归入「${charObj.name} / ${groupName}」（${archive.messages.length} 楼${rxHint}${cleanHint}）`);
+  if (globalSync.synced > 0) {
+    showToast(`已同步 ${globalSync.synced} 条生效的全局正则`);
+  }
 }
 
 /* Global hook invoked by Android Native Local HTTP Receiver (127.0.0.1:9527) */

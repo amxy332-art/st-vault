@@ -16,15 +16,19 @@ import {
 export { isFrontendHtml };
 
 /**
- * Replace SillyTavern {{user}} and {{char}} macros (case-insensitive).
+ * Replace SillyTavern {{user}}, {{char}}, and {{lastMessageId}} macros (case-insensitive).
  */
 export function replaceMacros(text, context = {}) {
   if (!text || typeof text !== 'string') return '';
   const userName = context.userName || 'User';
   const charName = context.charName || 'Character';
+  const lastMessageId = context.lastMessageId !== undefined && context.lastMessageId !== null
+    ? String(context.lastMessageId)
+    : (context.floorIdx !== undefined && context.floorIdx !== null ? String(context.floorIdx) : '0');
   return text
     .replace(/\{\{user\}\}/gi, userName)
-    .replace(/\{\{char\}\}/gi, charName);
+    .replace(/\{\{char\}\}/gi, charName)
+    .replace(/\{\{lastMessageId\}\}/gi, lastMessageId);
 }
 
 /**
@@ -61,24 +65,26 @@ export function unescapeRegexSlashes(body) {
   return out;
 }
 
-function escapeLiteralRegExp(str) {
+export function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
  * Parse a SillyTavern findRegex string such as "/<wa_sky\\s+time=\"(.*?)\">[\\s\\S]*?<\\/wa_sky>/is",
- * "/<cen_postal>([\\s\\S]*?)<\\/cen_postal>/i", or a plain pattern like "<StatusPlaceHolderImpl/>"
- * into a compiled RegExp. Always ensures `g` flag (unless `y` is set) so multiple matches are
- * stably replaced even when the source rule omits `g`.
+ * "/<cen_postal>([\\s\\S]*?)<\\/cen_postal>/i", or a plain literal tag like "<StatusPlaceHolderImpl/>"
+ * into a compiled RegExp.
+ * - Strictly parses `/pattern/flags` ONLY when `findRegex` matches `/^\/([\s\S]+)\/([gimsuy]*)$/`.
+ * - When not starting with `/` (e.g. `<StatusPlaceHolderImpl/>`), never splits on internal `/>`;
+ *   escapes literally via `escapeRegExp` with global + case-insensitive flags.
  */
-export function compileStRegex(patternInput, defaultFlags = 'gm', macroCtx = null) {
+export function compileStRegex(patternInput, defaultFlags = 'gi', macroCtx = null) {
   if (!patternInput || typeof patternInput !== 'string') return null;
   const raw = macroCtx ? replaceMacros(patternInput, macroCtx) : patternInput;
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Match /pattern/flags syntax used by SillyTavern (supports d, g, i, m, s, u, v, y)
-  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([dgimsuvy]*)$/);
+  // Match /pattern/flags syntax strictly when delimited by leading and trailing `/`
+  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
   try {
     if (slashMatch) {
       const body = unescapeRegexSlashes(slashMatch[1]);
@@ -89,16 +95,17 @@ export function compileStRegex(patternInput, defaultFlags = 'gm', macroCtx = nul
       const flags = Array.from(flagSet).join('');
       return new RegExp(body, flags);
     }
-    const defaultSet = new Set(String(defaultFlags || 'gm').split('').filter(Boolean));
+
+    // Non-slash plain text (such as `<StatusPlaceHolderImpl/>`): escape literally with g + i
+    const defaultSet = new Set(String(defaultFlags || 'gi').split('').filter(Boolean));
     if (!defaultSet.has('g') && !defaultSet.has('y')) {
       defaultSet.add('g');
     }
-    const flags = Array.from(defaultSet).join('');
-    try {
-      return new RegExp(raw, flags);
-    } catch (_) {
-      return new RegExp(escapeLiteralRegExp(trimmed), flags);
+    if (!defaultSet.has('i')) {
+      defaultSet.add('i');
     }
+    const flags = Array.from(defaultSet).join('');
+    return new RegExp(escapeRegExp(trimmed), flags);
   } catch (err) {
     console.warn('[ST Vault] Invalid regex skipped:', patternInput, err);
     return null;
@@ -113,8 +120,9 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
   const isSurfaceRule = (rule.mode || 'surface') === 'surface';
   if (isSurfaceRule && isPromptOnlyRule(rule)) return text;
 
-  const regex = compileStRegex(rule.findRegex, rule.flags || 'gm', macroCtx);
-  if (!regex) return text;
+  const sourceText = isSurfaceRule ? String(text).replace(/\r\n?/g, '\n') : String(text);
+  const regex = compileStRegex(rule.findRegex, rule.flags || 'gi', macroCtx);
+  if (!regex) return sourceText;
 
   const replaceTemplate = replaceMacros(rule.replaceString ?? '', macroCtx);
   const trimList = Array.isArray(rule.trimStrings)
@@ -136,7 +144,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
 
     // Single-pass safe replacer: avoids cascading replacement when captured text contains $,
     // preserves $' / $` inside large HTML/JS status bar bodies, and cleanly expands $1..$N & named groups.
-    return text.replace(regex, (...args) => {
+    return sourceText.replace(regex, (...args) => {
       const hasNamedGroups = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
       const groupsObj = hasNamedGroups ? args[args.length - 1] : null;
       const fullMatch = args[0];
@@ -176,7 +184,7 @@ export function runSingleRegexRule(text, rule, macroCtx = {}) {
     });
   } catch (err) {
     console.warn('[ST Vault] Regex replace error:', rule.name, err);
-    return text;
+    return sourceText;
   }
 }
 
@@ -200,11 +208,15 @@ export function doesRuleMatchScope(rule, isUserFloor) {
 
 /**
  * Run an ordered list of regex rules filtered by mode ('surface' | 'direct').
- * Hard-skips promptOnly rules (`promptOnly === true && markdownOnly !== true`) during rendering
- * and never applies SillyTavern minDepth/maxDepth cutoffs so all archived floors render cleanly.
+ * Normalizes CRLF (\r\n) -> LF (\n) before surface regexes, hard-skips promptOnly rules
+ * (`promptOnly === true && markdownOnly !== true`), and intentionally ignores SillyTavern
+ * minDepth/maxDepth cutoffs so all archived floors render cleanly.
  */
 export function applyRegexPipeline(rawText, rules, { mode = 'surface', isUser = false, macroCtx = {} } = {}) {
   let output = rawText ?? '';
+  if (mode === 'surface' && typeof output === 'string') {
+    output = output.replace(/\r\n?/g, '\n');
+  }
   if (!Array.isArray(rules)) return output;
 
   for (const rule of rules) {
@@ -291,6 +303,9 @@ export function normalizeImportedRegexRules(parsedJson, defaults = {}) {
       placement,
       promptOnly,
       markdownOnly,
+      substituteRegex: item.substituteRegex ?? item.substitute_regex ?? 0,
+      minDepth: item.minDepth ?? item.min_depth ?? null,
+      maxDepth: item.maxDepth ?? item.max_depth ?? null,
       enabled,
       bindType,
       characterId: bindType === 'character' ? (item.characterId || defaultCharacterId) : null,
@@ -587,7 +602,7 @@ function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
  *   -> (in mountShadowFloor) Mount real <iframe> DOM nodes & Track B hijack -> Dialogue quote coloring
  */
 export function renderFloorMarkup(processedText, macroCtx = {}) {
-  let src = replaceMacros(processedText ?? '', macroCtx);
+  let src = replaceMacros(String(processedText ?? '').replace(/\r\n?/g, '\n'), macroCtx);
 
   const trackACards = [];
   const codePlaceholders = [];

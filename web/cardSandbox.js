@@ -304,6 +304,26 @@ function parseTopLevelHtmlUnit(src, pos) {
     return { type: 'meta', start: pos, end: openEnd, hasScript: false, hasStyle: false };
   }
 
+  if (tagName === 'input') {
+    return { type: 'control', start: pos, end: openEnd, hasScript: false, hasStyle: false };
+  }
+
+  if (tagName === 'label') {
+    if (isSelfClosing) {
+      return { type: 'control', start: pos, end: openEnd, hasScript: false, hasStyle: false };
+    }
+    const closeEnd = findMatchingCloseTag(src, 'label', openEnd, true);
+    if (closeEnd === -1) return null;
+    const raw = src.slice(pos, closeEnd);
+    return {
+      type: 'control',
+      start: pos,
+      end: closeEnd,
+      hasScript: /<script(?=[\s/>])/i.test(raw),
+      hasStyle: /<style(?=[\s/>])/i.test(raw),
+    };
+  }
+
   if (TRACK_A_CONTAINER_TAGS.has(tagName)) {
     if (isSelfClosing) {
       return { type: 'container', start: pos, end: openEnd, hasScript: false, hasStyle: false };
@@ -665,6 +685,8 @@ export function buildOfflineShimScript({
   charName = 'Character',
   floorIdx = 0,
   totalFloors = 1,
+  swipeId = 0,
+  swipeVariables = null,
   floorVariables = null,
   chatVariables = null,
   floorMessage = '',
@@ -676,8 +698,16 @@ export function buildOfflineShimScript({
   const safeFloorIdx = Number.isFinite(Number(floorIdx)) && Number(floorIdx) >= 0 ? Math.floor(Number(floorIdx)) : 0;
   const parsedTotal = Number.isFinite(Number(totalFloors)) && Number(totalFloors) > 0 ? Math.floor(Number(totalFloors)) : 1;
   const safeTotalFloors = Math.max(parsedTotal, safeFloorIdx + 1);
-  const safeFloorVars = safeJsonForInlineScript(isPlainObj(floorVariables) ? floorVariables : {});
-  const safeChatVars = safeJsonForInlineScript(isPlainObj(chatVariables) ? chatVariables : {});
+  const safeSwipeId = Number.isFinite(Number(swipeId)) && Number(swipeId) >= 0 ? Math.floor(Number(swipeId)) : 0;
+  const isNonEmptyPlain = (v) => isPlainObj(v) && Object.keys(v).length > 0;
+  const resolvedFloorVars = (
+    (Array.isArray(swipeVariables) && isNonEmptyPlain(swipeVariables[safeSwipeId]) ? swipeVariables[safeSwipeId] : null) ||
+    (isNonEmptyPlain(floorVariables) ? floorVariables : null) ||
+    (isNonEmptyPlain(chatVariables) ? chatVariables : null) ||
+    {}
+  );
+  const safeFloorVars = safeJsonForInlineScript(resolvedFloorVars);
+  const safeChatVars = safeJsonForInlineScript(isNonEmptyPlain(chatVariables) ? chatVariables : {});
   const safeFloorMessage = safeJsonForInlineScript(typeof floorMessage === 'string' ? floorMessage : '');
   const safeFloorIsUser = Boolean(floorIsUser);
 
@@ -688,6 +718,7 @@ export function buildOfflineShimScript({
   var CHAR_NAME = ${safeChar};
   var FLOOR_IDX = ${safeFloorIdx};
   var TOTAL_FLOORS = ${safeTotalFloors};
+  var SWIPE_ID = ${safeSwipeId};
   var INITIAL_FLOOR_VARS = ${safeFloorVars};
   var INITIAL_CHAT_VARS = ${safeChatVars};
   var FLOOR_MESSAGE = ${safeFloorMessage};
@@ -1290,6 +1321,35 @@ export function buildOfflineShimScript({
         cur[keys[keys.length - 1]] = value;
         return obj;
       },
+      has: function(obj, path) {
+        if (obj == null) return false;
+        var keys = toPath(path);
+        if (!keys.length) return false;
+        var cur = obj;
+        for (var i = 0; i < keys.length; i++) {
+          if (cur == null || !Object.prototype.hasOwnProperty.call(Object(cur), keys[i])) return false;
+          cur = cur[keys[i]];
+        }
+        return true;
+      },
+      isPlainObject: function(v) {
+        if (v === null || typeof v !== 'object' || Object.prototype.toString.call(v) !== '[object Object]') return false;
+        var proto = Object.getPrototypeOf(v);
+        return proto === null || proto === Object.prototype;
+      },
+      isObject: function(v) {
+        var t = typeof v;
+        return v != null && (t === 'object' || t === 'function');
+      },
+      isArray: Array.isArray,
+      isNil: function(v) {
+        return v === null || v === undefined;
+      },
+      escape: function(str) {
+        if (str == null) return '';
+        var map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        return String(str).replace(/[&<>"']/g, function(ch) { return map[ch]; });
+      },
       merge: function(target) {
         var out = target && typeof target === 'object' ? target : {};
         for (var i = 1; i < arguments.length; i++) {
@@ -1310,6 +1370,7 @@ export function buildOfflineShimScript({
       isEmpty: function(v) {
         if (v == null) return true;
         if (Array.isArray(v) || typeof v === 'string') return v.length === 0;
+        if (v instanceof Map || v instanceof Set) return v.size === 0;
         if (typeof v === 'object') return Object.keys(v).length === 0;
         return false;
       },
@@ -1319,7 +1380,7 @@ export function buildOfflineShimScript({
     };
   }
 
-  /* ---- 3. Offline TavernHelper / SillyTavern / toastr API Shims (MVU Ready) ---- */
+  /* ---- 3. Offline TavernHelper / Mvu / SillyTavern / toastr API Shims (MVU Ready) ---- */
   function safeDeepClone(val) {
     if (!val || typeof val !== 'object') return {};
     try {
@@ -1330,6 +1391,30 @@ export function buildOfflineShimScript({
   }
   function hasOwnKeys(obj) {
     return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0;
+  }
+  function parseVarPath(path) {
+    if (Array.isArray(path)) return path.map(String);
+    if (path == null) return [];
+    var out = [];
+    String(path).replace(/[^.[\\]]+|\\[(\\d+|'[^']*'|"[^"]*")\\]/g, function(m, bracket) {
+      if (bracket !== undefined) {
+        out.push(bracket.replace(/^['"]|['"]$/g, ''));
+      } else {
+        out.push(m);
+      }
+    });
+    return out;
+  }
+  function readPathValue(obj, path) {
+    if (obj == null || typeof obj !== 'object') return undefined;
+    var keys = parseVarPath(path);
+    if (!keys.length) return obj;
+    var cur = obj;
+    for (var i = 0; i < keys.length; i++) {
+      if (cur == null || !(keys[i] in Object(cur))) return undefined;
+      cur = cur[keys[i]];
+    }
+    return cur;
   }
 
   var floorVars = safeDeepClone(INITIAL_FLOOR_VARS);
@@ -1438,7 +1523,7 @@ export function buildOfflineShimScript({
       is_user: FLOOR_IS_USER,
       is_hidden: false,
       message: FLOOR_MESSAGE,
-      swipe_id: 0,
+      swipe_id: SWIPE_ID,
       swipes: [FLOOR_MESSAGE],
       data: activeVars,
       swipes_data: [safeDeepClone(activeVars)]
@@ -1453,11 +1538,73 @@ export function buildOfflineShimScript({
   function safeSubstitudeMacros(str) {
     return String(str == null ? '' : str)
       .replace(/\\{\\{user\\}\\}/gi, USER_NAME)
-      .replace(/\\{\\{char\\}\\}/gi, CHAR_NAME);
+      .replace(/\\{\\{char\\}\\}/gi, CHAR_NAME)
+      .replace(/\\{\\{lastMessageId\\}\\}/gi, String(safeGetLastMessageId()));
+  }
+
+  /* ---- 3b. Read-only MVU (window.Mvu) & waitGlobalInitialized Runtime Shims ---- */
+  var mvuEvents = Object.freeze({
+    BEFORE_MESSAGE_UPDATE: 'mvu_before_message_update',
+    SINGLE_VARIABLE_UPDATED: 'mvu_single_variable_updated',
+    VARIABLE_UPDATE_STARTED: 'mvu_variable_update_started',
+    VARIABLE_UPDATE_ENDED: 'mvu_variable_update_ended',
+    VARIABLE_INITIALIZED: 'mvu_variable_initialized',
+    COMMAND_PARSED: 'mvu_command_parsed'
+  });
+
+  function safeGetMvuData(opt) {
+    var option = opt && typeof opt === 'object' ? opt : { type: 'message' };
+    var snapshot = option.type === 'chat'
+      ? safeGetVariables({ type: 'chat' })
+      : safeGetVariables({ type: 'message' });
+    var cloned = safeDeepClone(snapshot);
+    if (!('stat_data' in cloned)) {
+      cloned.stat_data = {};
+    }
+    return cloned;
+  }
+
+  function safeGetRecordFromMvuData(data, path) {
+    if (!data || typeof data !== 'object') return undefined;
+    if (path === undefined || path === null || path === '') {
+      return data.stat_data !== undefined ? data.stat_data : data;
+    }
+    var direct = readPathValue(data, path);
+    if (direct !== undefined) return direct;
+    if (data.stat_data && typeof data.stat_data === 'object') {
+      return readPathValue(data.stat_data, path);
+    }
+    return undefined;
+  }
+
+  var mvuApi = Object.freeze({
+    __stVaultShim: true,
+    events: mvuEvents,
+    getMvuData: safeGetMvuData,
+    getRecordFromMvuData: safeGetRecordFromMvuData,
+    setMvuVariable: safeOnlineBlocked('Mvu.setMvuVariable', false),
+    replaceMvuData: safeOnlineBlocked('Mvu.replaceMvuData', undefined),
+    parseMessage: function() { return Promise.resolve(); },
+    isDuringExtraAnalysis: function() { return false; }
+  });
+
+  if (typeof window.Mvu === 'undefined') {
+    window.Mvu = mvuApi;
+  }
+
+  function safeWaitGlobalInitialized(name) {
+    return Promise.resolve(name ? (window[name] !== undefined && window[name] !== null ? window[name] : {}) : {});
+  }
+  if (typeof window.waitGlobalInitialized === 'undefined') {
+    window.waitGlobalInitialized = safeWaitGlobalInitialized;
   }
 
   var tavernHelperApi = {
     __stVaultShim: true,
+    Mvu: window.Mvu || mvuApi,
+    getMvuData: safeGetMvuData,
+    getRecordFromMvuData: safeGetRecordFromMvuData,
+    waitGlobalInitialized: safeWaitGlobalInitialized,
     triggerSlash: safeTriggerSlash,
     getChatMessages: safeGetChatMessages,
     setChatMessages: safeOnlineBlocked('setChatMessages', undefined),
@@ -1493,7 +1640,11 @@ export function buildOfflineShimScript({
     formatAsTavernRegexedString: function(str) { return String(str == null ? '' : str); }
   };
 
-  if (typeof window.TavernHelper === 'undefined') window.TavernHelper = tavernHelperApi;
+  if (typeof window.TavernHelper === 'undefined') {
+    window.TavernHelper = tavernHelperApi;
+  } else if (window.TavernHelper && typeof window.TavernHelper.Mvu === 'undefined') {
+    try { window.TavernHelper.Mvu = window.Mvu || mvuApi; } catch (_) {}
+  }
   if (typeof window.triggerSlash === 'undefined') window.triggerSlash = tavernHelperApi.triggerSlash;
   if (typeof window.getChatMessages === 'undefined') window.getChatMessages = tavernHelperApi.getChatMessages;
   if (typeof window.setChatMessages === 'undefined') window.setChatMessages = tavernHelperApi.setChatMessages;
@@ -1525,7 +1676,7 @@ export function buildOfflineShimScript({
       name: FLOOR_IS_USER ? USER_NAME : CHAR_NAME,
       is_user: FLOOR_IS_USER,
       mes: FLOOR_MESSAGE,
-      swipe_id: 0,
+      swipe_id: SWIPE_ID,
       swipes: [FLOOR_MESSAGE],
       variables: [floorVars]
     };
@@ -1622,6 +1773,24 @@ export function buildHeightMeasureScript(cardId) {
       var rect = el.getBoundingClientRect();
       var mb = parseFloat(cs.marginBottom) || 0;
       var bottom = (rect.bottom - bodyRect.top) + mb;
+      if (rect.height <= 0 && cs.overflow !== 'hidden' && cs.overflowY !== 'hidden' && cs.maxHeight === 'none') {
+        var sh = el.scrollHeight || 0;
+        var scrollBottom = (rect.top - bodyRect.top) + sh + mb;
+        if (scrollBottom > bottom) bottom = scrollBottom;
+        if (el.querySelectorAll) {
+          var inner = el.querySelectorAll('.wa-sky-content, [class*="content"], section, div');
+          for (var j = 0; j < inner.length && j < 40; j++) {
+            var sub = inner[j];
+            var subCs = window.getComputedStyle(sub);
+            if (subCs.display === 'none') continue;
+            var subRect = sub.getBoundingClientRect();
+            if (subRect.height > 0) {
+              var subBottom = (subRect.bottom - bodyRect.top) + (parseFloat(subCs.marginBottom) || 0);
+              if (subBottom > bottom) bottom = subBottom;
+            }
+          }
+        }
+      }
       if (bottom > maxChildBottom) maxChildBottom = bottom;
     }
 
@@ -1737,14 +1906,16 @@ export function createSrcContent(rawHtml, options = {}) {
   const cleanRaw = String(rawHtml || '').replace(/^\uFEFF/, '');
   const processed = replaceVhInContent(cleanRaw);
 
-  const baseResetStyle = `<style data-st-vault="base-reset">:root{--TH-viewport-height:${viewportHeight}px;}*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}html,body{margin:0!important;padding:0;overflow:hidden!important;max-width:100%!important;background:transparent;-webkit-tap-highlight-color:transparent;}body :where(:not(summary):not(button):not(a):not(input):not(textarea):not(select)){-webkit-touch-callout:none;}</style>`;
-  const antiCollapseStyle = `<style data-st-vault="anti-collapse">html{height:auto!important;min-height:0!important;}body{display:flow-root!important;height:auto!important;min-height:0!important;}</style>`;
+  const baseResetStyle = `<style data-st-vault="base-reset">:root{--TH-viewport-height:${viewportHeight}px;}*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}html,body{margin:0!important;padding:0;width:100%;overflow:hidden!important;max-width:100%!important;background:transparent;-webkit-tap-highlight-color:transparent;}body :where(:not(summary):not(button):not(a):not(input):not(textarea):not(select)){-webkit-touch-callout:none;}</style>`;
+  const antiCollapseStyle = `<style data-st-vault="anti-collapse">html{height:auto!important;min-height:0!important;}body{display:flow-root!important;width:100%!important;height:auto!important;min-height:0!important;}</style>`;
   const offlineShim = buildOfflineShimScript({
     cardId,
     userName: options.userName,
     charName: options.charName,
     floorIdx: options.floorIdx,
     totalFloors: options.totalFloors,
+    swipeId: options.swipeId,
+    swipeVariables: options.swipeVariables,
     floorVariables: options.floorVariables,
     chatVariables: options.chatVariables,
     floorMessage: options.floorMessage,
@@ -1959,6 +2130,8 @@ export function createCardIframeElement(rawHtml, context = {}) {
     charName: context.charName,
     floorIdx: context.floorIdx,
     totalFloors: context.totalFloors,
+    swipeId: context.swipeId,
+    swipeVariables: context.swipeVariables,
     floorVariables: context.floorVariables,
     chatVariables: context.chatVariables,
     floorMessage: context.floorMessage,
