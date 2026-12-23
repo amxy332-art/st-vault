@@ -706,6 +706,18 @@
   font-weight: 500;
 }
 
+.stv-current-floor-tag {
+  font-size: 10px;
+  line-height: 1.35;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--stv-accent-soft);
+  border: 1px solid var(--stv-accent-border);
+  color: var(--stv-accent);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
 .stv-floor-snippet {
   font-size: 12px;
   color: var(--stv-text-muted);

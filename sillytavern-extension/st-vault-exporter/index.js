@@ -184,7 +184,7 @@
     const disabled = Boolean(r.disabled ?? (r.enabled === false));
     if (disabled) return null;
 
-    const explicitGroup = source === 'preset' ? '' : extractExplicitRegexGroup(r);
+    const explicitGroup = extractExplicitRegexGroup(r);
     const resolvedGroup = String(explicitGroup || defaultGroup || '').trim();
 
     const item = {
@@ -205,14 +205,20 @@
       source: source || 'character',
     };
 
-    if (resolvedGroup) {
+    for (const key of ['group', 'groupName', 'folder', 'category']) {
+      if (typeof r[key] === 'string' && r[key].trim()) {
+        item[key] = r[key].trim();
+      }
+    }
+
+    if (resolvedGroup && (source !== 'preset' || explicitGroup)) {
       item.group = resolvedGroup;
       item.groupName = resolvedGroup;
     }
     if (source === 'preset' && presetName) {
       item.presetName = presetName;
     }
-    if (source === 'character') {
+    if (source === 'character' || source === 'preset') {
       item._hasExplicitGroup = Boolean(explicitGroup);
     }
     return item;
@@ -432,6 +438,11 @@
       ? [...r.trimStrings]
       : (Array.isArray(r.trim_strings) ? [...r.trim_strings] : []);
 
+    const resolvedType = scope === 'preset' ? 'preset' : 'global';
+    const resolvedPresetName = resolvedType === 'preset'
+      ? String(presetName || r.presetName || '').trim()
+      : '';
+
     const rule = {
       id: r.id ?? '',
       scriptName: r.scriptName ?? r.script_name ?? '',
@@ -445,12 +456,30 @@
       substituteRegex: r.substituteRegex ?? r.substitute_regex ?? 0,
       minDepth: r.minDepth ?? r.min_depth ?? null,
       maxDepth: r.maxDepth ?? r.max_depth ?? null,
-      scope: scope === 'preset' ? 'preset' : 'global',
+      scope: resolvedType,
+      sourceType: resolvedType,
     };
 
-    if (scope === 'preset' && presetName) {
-      rule.presetName = presetName;
+    // Preserve any original group-like metadata fields if present
+    for (const key of ['group', 'groupName', 'folder', 'category']) {
+      if (typeof r[key] === 'string' && r[key].trim()) {
+        rule[key] = r[key].trim();
+      }
     }
+
+    const explicitGroup = extractExplicitRegexGroup(r);
+    const existingImportGroup = typeof r.importGroup === 'string' ? r.importGroup.trim() : '';
+    if (resolvedType === 'preset') {
+      if (resolvedPresetName) {
+        rule.presetName = resolvedPresetName;
+      }
+      rule.importGroup = explicitGroup || existingImportGroup || (
+        resolvedPresetName ? `预设 · ${resolvedPresetName}` : '预设附加'
+      );
+    } else {
+      rule.importGroup = explicitGroup || existingImportGroup || '全局正则';
+    }
+
     return rule;
   }
 
@@ -475,7 +504,7 @@
 
   /**
    * Collect enabled global regexes strictly from `ctx.extensionSettings.regex`
-   * (with TavernHelper global scope fallback). Tags each rule with `scope: 'global'`.
+   * (with TavernHelper global scope fallback). Tags each rule with `scope: 'global'` / `sourceType: 'global'`.
    */
   function collectActiveGlobalRegexesOnly(ctx, { includePromptOnly = true } = {}) {
     const rawCandidates = [];
@@ -504,7 +533,7 @@
   }
 
   /**
-   * Merge user-selected global regexes (`scope: 'global'`) and preset regexes (`scope: 'preset'`)
+   * Merge user-selected global regexes (`sourceType: 'global'`) and preset regexes (`sourceType: 'preset'`)
    * into the exported top-level `global_regexes` array with deduplication.
    */
   function mergeGlobalAndPresetRegexes(selectedGlobalList = [], selectedPresetList = [], activePresetName = '') {
@@ -516,7 +545,7 @@
     }
 
     for (const item of selectedPresetList || []) {
-      const presetLabel = item?.presetName || item?.group || activePresetName || '';
+      const presetLabel = String(item?.presetName || activePresetName || '').trim();
       const rule = normalizeGlobalRegexRule(item, {
         allowPromptOnly: true,
         scope: 'preset',
@@ -526,6 +555,73 @@
     }
 
     return deduplicateGlobalRegexRules(combined);
+  }
+
+  /**
+   * Detect the 0-based index of the floor currently being read inside SillyTavern's `#chat` container.
+   * - Prefers the visible `.mes[mesid]` covering the reading anchor (35%–40% down the visible viewport, using 37.5%).
+   * - If the anchor sits in a gap, picks the `.mes[mesid]` with the largest visible height ratio.
+   * - Falls back to the latest floor (`Math.max(0, chat.length - 1)`) if no `.mes` is visible.
+   */
+  function detectCurrentVisibleFloorIndex(ctx) {
+    const total = Array.isArray(ctx?.chat) ? ctx.chat.length : 0;
+    const fallback = Math.max(0, total - 1);
+
+    try {
+      const chatEl = document.getElementById('chat');
+      if (!chatEl || typeof chatEl.querySelectorAll !== 'function') return fallback;
+      const nodes = Array.from(chatEl.querySelectorAll('.mes[mesid]'));
+      if (nodes.length === 0) return fallback;
+
+      const winH = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
+      const cRect = typeof chatEl.getBoundingClientRect === 'function'
+        ? chatEl.getBoundingClientRect()
+        : { top: 0, bottom: winH };
+      const viewTop = Math.max(0, cRect.top);
+      const viewBottom = Math.min(winH, cRect.bottom > viewTop ? cRect.bottom : winH);
+      const viewHeight = viewBottom - viewTop;
+      if (viewHeight <= 0) return fallback;
+
+      const anchorY = viewTop + viewHeight * 0.375;
+      let anchorCandidate = null;
+      let bestRatioCandidate = null;
+
+      for (const node of nodes) {
+        const rawId = node.getAttribute ? node.getAttribute('mesid') : node.dataset?.mesid;
+        const mesId = parseInt(rawId, 10);
+        if (!Number.isInteger(mesId) || mesId < 0) continue;
+        if (total > 0 && mesId >= total) continue;
+        if (typeof node.getBoundingClientRect !== 'function') continue;
+
+        const rect = node.getBoundingClientRect();
+        if (!rect || rect.height <= 0) continue;
+
+        const visTop = Math.max(rect.top, viewTop);
+        const visBottom = Math.min(rect.bottom, viewBottom);
+        const visHeight = visBottom - visTop;
+        if (visHeight <= 0) continue;
+
+        if (rect.top <= anchorY && rect.bottom >= anchorY) {
+          anchorCandidate = mesId;
+          break;
+        }
+
+        const denom = Math.max(1, Math.min(rect.height, viewHeight));
+        const ratio = visHeight / denom;
+        if (
+          !bestRatioCandidate ||
+          ratio > bestRatioCandidate.ratio ||
+          (ratio === bestRatioCandidate.ratio && visHeight > bestRatioCandidate.visHeight)
+        ) {
+          bestRatioCandidate = { mesId, ratio, visHeight };
+        }
+      }
+
+      if (anchorCandidate !== null) return anchorCandidate;
+      if (bestRatioCandidate !== null) return bestRatioCandidate.mesId;
+    } catch (_) {}
+
+    return fallback;
   }
 
   function makeFloorSnippet(mes) {
@@ -916,8 +1012,9 @@
     }
     applyThemeToElement(backdrop);
 
-    // Default: auto-select ONLY the latest floor (total - 1)
-    const selectedSet = new Set([total - 1]);
+    // Default: auto-select currently visible floor in #chat (falling back to latest floor)
+    const currentFloorIdx = detectCurrentVisibleFloorIndex(ctx);
+    const selectedSet = new Set([currentFloorIdx]);
     // Default check only display-rendering rules; leave promptOnly-only rules unchecked
     const selectedRegexIdx = new Set(
       capturedRegex.map((r, i) => (isPromptOnlyRule(r) ? -1 : i)).filter(i => i >= 0)
@@ -935,8 +1032,8 @@
     let isPresetListExpanded = false; // Default collapsed so mobile modal stays compact
 
     // Lightweight pagination window: render latest FLOOR_PAGE_SIZE floors first,
-    // allow loading earlier batches or jumping directly to any floor #1..total.
-    let visibleStartIdx = Math.max(0, total - FLOOR_PAGE_SIZE);
+    // expanding earlier if needed so the currently viewed floor is always visible.
+    let visibleStartIdx = Math.max(0, Math.min(total - FLOOR_PAGE_SIZE, currentFloorIdx - 10));
 
     const buildRegexRowHtml = ({ r, idx, chkClass, dataAttr, checked, tagText }) => {
       const promptOnly = isPromptOnlyRule(r);
@@ -1213,6 +1310,9 @@
       const checked = selectedSet.has(idx);
       const speaker = m.name || (m.is_user ? userName : charName);
       const roleTag = m.is_user ? '用户' : 'AI';
+      const currentTag = idx === currentFloorIdx
+        ? `<span class="stv-current-floor-tag">当前位置</span>`
+        : '';
       return `
         <label class="stv-floor-item ${checked ? 'checked' : ''}" data-floor-idx="${idx}">
           <input type="checkbox" class="stv-floor-chk" data-idx="${idx}" ${checked ? 'checked' : ''} />
@@ -1221,6 +1321,7 @@
               <span class="stv-floor-num">#${idx + 1}</span>
               <span>${escapeHtml(speaker)}</span>
               <span class="stv-role-tag">${roleTag}</span>
+              ${currentTag}
             </div>
             <div class="stv-floor-snippet">${escapeHtml(makeFloorSnippet(m.mes))}</div>
           </div>
@@ -1304,8 +1405,14 @@
       updateSelectionCount();
     });
 
-    // Initial render scrolled to latest floor
-    renderFloorWindow({ scrollToBottom: true });
+    // Initial render centered on the currently viewed floor
+    renderFloorWindow();
+    const initialCurrentRow = floorListEl.querySelector(`.stv-floor-item[data-floor-idx="${currentFloorIdx}"]`);
+    if (initialCurrentRow && typeof initialCurrentRow.scrollIntoView === 'function') {
+      try {
+        initialCurrentRow.scrollIntoView({ block: 'center' });
+      } catch (_) {}
+    }
 
     // Jump to specific 1-based floor number
     const jumpInput = backdrop.querySelector('#stv-jump-input');
