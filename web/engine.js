@@ -663,25 +663,28 @@ function extractIndentedFrontendCodeBlocks(src, codePlaceholders) {
 
 /**
  * Convert processed floor text (after surface regex pipeline + macro substitution)
- * into `{ html, extractedStyles, trackACards }` ready for Shadow DOM injection.
+ * into `{ html, extractedStyles, trackACards, staticShadowCards }` ready for Shadow DOM injection.
  * Pipeline order:
  *   Surface Regex -> Fenced frontend card extraction -> Track A bare HTML extraction
- *   -> Sanitization & Markdown rendering -> Restore safe <div data-st-sandbox-idx> placeholders
- *   -> (in mountShadowFloor) Mount real <iframe> DOM nodes & Track B hijack -> Dialogue quote coloring
+ *   (iframe sandbox for docs/scripts vs Shadow DOM for static <style>+HTML)
+ *   -> Sanitization & Markdown rendering -> Restore safe placeholders
+ *   -> (in mountShadowFloor) Mount Shadow DOM static cards & sandbox <iframe> nodes -> Dialogue quote coloring
  */
 export function renderFloorMarkup(processedText, macroCtx = {}) {
   let src = replaceMacros(String(processedText ?? '').replace(/\r\n?/g, '\n'), macroCtx);
 
   const trackACards = [];
+  const staticShadowCards = [];
   const codePlaceholders = [];
 
   // 1. Pre-extract fenced code blocks FIRST (matching isFrontendHtml -> \u0000SANDBOXCARD_N\u0000,
   //    plain code fences -> \u0000CODEBLOCK_N\u0000), preventing Track A from colliding with fenced <!DOCTYPE>
   src = extractFencedCodeBlocks(src, codePlaceholders, trackACards);
 
-  // 2. Track A (Pre-Markdown): extract remaining bare complete HTML docs, interactive <script>
-  //    blocks, and self-contained <style>+UI cards outside fences into \u0000SANDBOXCARD_N\u0000
-  const { text: afterTrackA } = extractBareFrontendCards(src, trackACards);
+  // 2. Track A (Pre-Markdown): extract remaining bare complete HTML docs & interactive <script>
+  //    blocks into trackACards (\u0000SANDBOXCARD_N\u0000 -> iframe), and bare static <style>+HTML
+  //    cards into staticShadowCards (\u0000SHADOWCARD_N\u0000 -> isolated Shadow DOM)
+  const { text: afterTrackA } = extractBareFrontendCards(src, trackACards, staticShadowCards);
   src = afterTrackA;
 
   // 2b. Preserve 4-space indented frontend HTML blocks as <pre><code> for Track B fallback hijack
@@ -713,12 +716,12 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
   // 7. Apply inline emphasis & dialogue quote highlighting strictly on prose
   src = formatOutsideHtmlTags(src);
 
-  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/SANDBOXCARD placeholders)
+  // 8. Paragraph & line-break wrapping (never wraps HTMLBLOCK/CODEBLOCK/SANDBOXCARD/SHADOWCARD placeholders)
   const blocks = src.trim().split(/\n{2,}/);
   const htmlBlocks = blocks.map(block => {
     const trimmed = block.trim();
     if (!trimmed) return '';
-    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK|SANDBOXCARD)_\d+\u0000$/.test(trimmed)) {
+    if (/^\u0000(?:HTMLBLOCK|CODEBLOCK|SANDBOXCARD|SHADOWCARD)_\d+\u0000$/.test(trimmed)) {
       return trimmed;
     }
     if (/^<!--ST_SANDBOX_CARD_\d+-->$/.test(trimmed)) {
@@ -732,9 +735,13 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
 
   let finalHtml = htmlBlocks.filter(Boolean).join('\n');
 
-  // 9. Restore protected HTML cards, code blocks, and safe <div> sandbox placeholders AFTER sanitization
+  // 9. Restore protected HTML cards, code blocks, and safe <div> card placeholders AFTER sanitization
   finalHtml = finalHtml.replace(/\u0000HTMLBLOCK_(\d+)\u0000/g, (_, idx) => htmlBlockPlaceholders[Number(idx)] || '');
   finalHtml = finalHtml.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
+  finalHtml = finalHtml.replace(
+    /\u0000SHADOWCARD_(\d+)\u0000/g,
+    (_, idx) => `<div class="st-shadow-card-placeholder" data-st-shadow-idx="${Number(idx)}"></div>`
+  );
   finalHtml = finalHtml.replace(
     /\u0000SANDBOXCARD_(\d+)\u0000/g,
     (_, idx) => `<div class="st-sandbox-placeholder" data-st-sandbox-idx="${Number(idx)}"></div>`
@@ -744,6 +751,7 @@ export function renderFloorMarkup(processedText, macroCtx = {}) {
     html: finalHtml,
     extractedStyles: extractedStyles.join('\n'),
     trackACards,
+    staticShadowCards,
   };
 }
 
@@ -955,6 +963,11 @@ iframe.st-card-iframe {
   margin: 8px 0;
   overflow: hidden;
   min-height: 40px;
+}
+.st-static-shadow-card {
+  display: block;
+  width: 100%;
+  margin: 8px 0;
 }
 details.st-card-collapsed {
   margin: 8px 0;
@@ -1170,6 +1183,103 @@ export function applyDialogueQuoteColoring(hostEl, enabled = false) {
 }
 
 /**
+ * Extract @import URLs and CSS rules from a bare static `<style> + HTML` card,
+ * returning `{ linkHrefs, headImportRules, cssBlocks, bodyHtml }` so `@import`
+ * converts cleanly into non-blocking `<link rel="stylesheet">` inside Shadow DOM.
+ */
+export function parseStaticShadowCardParts(rawHtml) {
+  const linkHrefs = [];
+  const headImportRules = [];
+  const seenHrefs = new Set();
+  const cssBlocks = [];
+
+  const withoutStyles = String(rawHtml || '').replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_, cssBody) => {
+    const cleanedBody = String(cssBody || '').replace(
+      /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s'"]+))\s*\)|"([^"]+)"|'([^']+)')[^;]*;/gi,
+      (fullMatch, u1, u2, u3, u4, u5) => {
+        const href = (u1 || u2 || u3 || u4 || u5 || '').trim();
+        if (href && !seenHrefs.has(href)) {
+          seenHrefs.add(href);
+          linkHrefs.push(href);
+          headImportRules.push(fullMatch.trim());
+        }
+        return '';
+      }
+    );
+    const adapted = adaptCssForShadowDom(cleanedBody);
+    if (adapted.css.trim()) {
+      cssBlocks.push(adapted.css);
+    }
+    return '';
+  });
+
+  // Defensively strip any stray <script> tags (scripted cards already route to iframe sandbox)
+  const bodyHtml = withoutStyles.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+
+  return { linkHrefs, headImportRules, cssBlocks, bodyHtml };
+}
+
+/**
+ * Create a Shadow DOM isolated host for a bare static `<style> + HTML` card
+ * (no `<script>`, no `<!DOCTYPE>`/`<html>`, no code fence).
+ * - Converts `@import url(...)` into `<link rel="stylesheet">` inside the Shadow Root
+ *   (and mirrors to `document.head` so `@font-face` applies in all Chromium/WebView builds).
+ * - Uses native browser flow layout so cards NEVER collapse to `0px` and `backdrop-filter`
+ *   blurs the actual reader background seamlessly.
+ */
+export function createStaticShadowCardElement(rawHtml) {
+  const host = document.createElement('div');
+  host.className = 'st-static-shadow-card';
+  host.setAttribute('data-st-card', '1');
+  host.setAttribute('data-st-static-card', '1');
+
+  const { linkHrefs, headImportRules, cssBlocks, bodyHtml } = parseStaticShadowCardParts(rawHtml);
+  if (headImportRules.length > 0) {
+    ensureDocumentHeadImports(headImportRules);
+  }
+
+  const cardShadow = host.attachShadow({ mode: 'open' });
+
+  const baseStyle = document.createElement('style');
+  baseStyle.textContent = ':host{display:block;width:100%;color:inherit;}*,*::before,*::after{box-sizing:border-box;}';
+  cardShadow.appendChild(baseStyle);
+
+  for (const href of linkHrefs) {
+    const linkEl = document.createElement('link');
+    linkEl.rel = 'stylesheet';
+    linkEl.href = href;
+    cardShadow.appendChild(linkEl);
+  }
+
+  for (const cssText of cssBlocks) {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cssText;
+    cardShadow.appendChild(styleEl);
+  }
+
+  const tpl = document.createElement('template');
+  tpl.innerHTML = bodyHtml;
+  cardShadow.appendChild(tpl.content);
+
+  try {
+    host.addEventListener('touchstart', () => {}, { passive: true });
+  } catch (_) {}
+
+  return host;
+}
+
+function hydrateStaticShadowCards(msgRoot, staticShadowCards = []) {
+  if (!msgRoot || !Array.isArray(staticShadowCards) || staticShadowCards.length === 0) return;
+  const slots = Array.from(msgRoot.querySelectorAll('.st-shadow-card-placeholder[data-st-shadow-idx]'));
+  for (const slot of slots) {
+    const idx = Number(slot.getAttribute('data-st-shadow-idx'));
+    const rawHtml = staticShadowCards[idx];
+    if (typeof rawHtml !== 'string' || !slot.parentNode) continue;
+    slot.parentNode.replaceChild(createStaticShadowCardElement(rawHtml), slot);
+  }
+}
+
+/**
  * Hydrate Track A placeholders (<div class="st-sandbox-placeholder" data-st-sandbox-idx="N"></div>
  * and legacy <!--ST_SANDBOX_CARD_N--> comments) and hijack Track B post-Markdown <pre><code>
  * blocks matching isFrontendHtml() into sandbox iframes or collapsed <details> bars.
@@ -1230,7 +1340,7 @@ function hydrateDualTrackSandboxCards(msgRoot, { trackACards = [], frontendCardR
 
 /**
  * Extract clean readable prose from a mounted Shadow DOM floor for "复制本层",
- * strictly ignoring sandbox iframes and collapsed frontend code <details>.
+ * strictly ignoring sandbox iframes, static shadow cards, and collapsed frontend code <details>.
  */
 export function extractCleanFloorText(hostEl) {
   if (!hostEl || !hostEl.shadowRoot) return '';
@@ -1239,7 +1349,7 @@ export function extractCleanFloorText(hostEl) {
 
   const clone = root.cloneNode(true);
   clone.querySelectorAll(
-    'iframe, .st-card-iframe, details.st-card-collapsed, [data-st-sandbox-card], script, style, noscript'
+    'iframe, .st-card-iframe, .st-static-shadow-card, [data-st-static-card], details.st-card-collapsed, [data-st-sandbox-card], script, style, noscript'
   ).forEach(el => el.remove());
 
   const BLOCK_TAGS = new Set([
@@ -1280,7 +1390,8 @@ export function extractCleanFloorText(hostEl) {
 /**
  * Mount rendered floor HTML + layered CSS safely inside an isolated ShadowRoot.
  * Enforces pipeline order:
- *   Surface Regex -> Track A extraction -> Markdown -> Track B hijack -> Dialogue quote coloring
+ *   Surface Regex -> Static Shadow Card / Track A extraction -> Markdown
+ *   -> Shadow DOM static card mounting & Track A/B iframe mounting -> Dialogue quote coloring
  */
 export function mountShadowFloor(
   hostEl,
@@ -1288,6 +1399,7 @@ export function mountShadowFloor(
     html,
     extractedStyles = '',
     trackACards = [],
+    staticShadowCards = [],
     globalCss = '',
     archiveCss = '',
     highlightQuery = '',
@@ -1322,6 +1434,7 @@ export function mountShadowFloor(
   `;
 
   const msgRoot = shadow.querySelector('.st-msg');
+  hydrateStaticShadowCards(msgRoot, staticShadowCards);
   hydrateDualTrackSandboxCards(msgRoot, {
     trackACards,
     frontendCardRenderEnabled,

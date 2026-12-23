@@ -347,7 +347,7 @@ function parseTopLevelHtmlUnit(src, pos) {
  * Scan a non-fenced text segment and extract Track A bare HTML documents,
  * bare <script>-powered interactive clusters, and bare <style> + UI container cards into `cards`.
  */
-function extractTrackAFromSegment(segment, cards) {
+function extractTrackAFromSegment(segment, cards, staticShadowCards = null) {
   if (!segment || !segment.includes('<')) return segment;
 
   // Quick pre-filter: bare full doc, <script> block, or <style> paired with a UI container
@@ -377,7 +377,7 @@ function extractTrackAFromSegment(segment, cards) {
   if (units.length === 0) return segment;
 
   // Group units separated ONLY by whitespace into contiguous clusters,
-  // splitting immediately after complete document closers (</html> or </body>)
+  // splitting after complete document closers (</html> or </body>) or blank-line-separated new cards
   const clusters = [];
   let current = [units[0]];
 
@@ -386,14 +386,20 @@ function extractTrackAFromSegment(segment, cards) {
     const curr = units[u];
     const gap = segment.slice(prev.end, curr.start);
     const onlyWhitespace = /^[\s\r\n]*$/.test(gap);
+    const hasBlankLine = /\n[ \t]*\n/.test(gap);
 
     // End cluster right after </html> or </body>, except when immediately followed by companion <script>/<style>
     const isCompanionTail = curr.type === 'script' || curr.type === 'style';
     const prevClosedDoc =
       (prev.type === 'html' && !isCompanionTail) ||
       (prev.type === 'body' && curr.type !== 'html' && !isCompanionTail);
+    // Also split when a completed card container/script is followed across a blank line by a fresh card starter
+    const startsFreshCardAfterBlankLine =
+      hasBlankLine &&
+      (prev.type === 'container' || prev.type === 'script') &&
+      (curr.type === 'style' || curr.type === 'doctype' || curr.type === 'html' || curr.type === 'head' || curr.type === 'body');
 
-    if (onlyWhitespace && !prevClosedDoc) {
+    if (onlyWhitespace && !prevClosedDoc && !startsFreshCardAfterBlankLine) {
       current.push(curr);
     } else {
       clusters.push(current);
@@ -402,7 +408,7 @@ function extractTrackAFromSegment(segment, cards) {
   }
   clusters.push(current);
 
-  // Determine which clusters qualify for Track A extraction
+  // Determine which clusters qualify for Track A extraction (iframe sandbox vs isolated Shadow DOM)
   const replacements = [];
   for (const cluster of clusters) {
     // Trim leading/trailing pure HTML comments from a cluster so stray comments aren't swallowed
@@ -428,13 +434,31 @@ function extractTrackAFromSegment(segment, cards) {
 
     if (!isFrontendHtml(rawHtml)) continue;
 
-    const cardIdx = cards.length;
-    cards.push(rawHtml);
-    replacements.push({
-      start: spanStart,
-      end: spanEnd,
-      placeholder: `\n\n\u0000SANDBOXCARD_${cardIdx}\u0000\n\n`,
-    });
+    const hasInlineEventHandler = /\son[a-z]+\s*=/i.test(rawHtml);
+    const isStaticStyleCard =
+      !hasDocTag &&
+      !hasScript &&
+      !hasInlineEventHandler &&
+      hasStyle &&
+      hasContainer;
+
+    if (isStaticStyleCard && Array.isArray(staticShadowCards)) {
+      const shadowIdx = staticShadowCards.length;
+      staticShadowCards.push(rawHtml);
+      replacements.push({
+        start: spanStart,
+        end: spanEnd,
+        placeholder: `\n\n\u0000SHADOWCARD_${shadowIdx}\u0000\n\n`,
+      });
+    } else {
+      const cardIdx = cards.length;
+      cards.push(rawHtml);
+      replacements.push({
+        start: spanStart,
+        end: spanEnd,
+        placeholder: `\n\n\u0000SANDBOXCARD_${cardIdx}\u0000\n\n`,
+      });
+    }
   }
 
   if (replacements.length === 0) return segment;
@@ -451,27 +475,29 @@ function extractTrackAFromSegment(segment, cards) {
 }
 
 /**
- * Track A entry point: extract bare frontend HTML documents, interactive
- * component blocks, and self-contained <style>+UI cards outside fenced code blocks
- * into sanitizer-safe \u0000SANDBOXCARD_N\u0000 placeholders.
+ * Track A entry point: extract bare frontend HTML documents & interactive <script>
+ * cards into `cards` (\u0000SANDBOXCARD_N\u0000 -> iframe sandbox), and bare static
+ * `<style> + HTML` cards into `staticShadowCards` (\u0000SHADOWCARD_N\u0000 -> Shadow DOM).
  */
-export function extractBareFrontendCards(text, existingCards = null) {
+export function extractBareFrontendCards(text, existingCards = null, existingStaticCards = null) {
   const cards = Array.isArray(existingCards) ? existingCards : [];
+  const staticShadowCards = Array.isArray(existingStaticCards) ? existingStaticCards : null;
   if (!text || typeof text !== 'string') {
-    return { text: '', cards };
+    return { text: '', cards, staticShadowCards: staticShadowCards || [] };
   }
   const hasDocOrScript = FRONTEND_DOC_RE.test(text) || /<script(?=[\s/>])/i.test(text);
   const hasStyleAndUi = /<style(?=[\s/>])/i.test(text) && FRONTEND_UI_TAG_RE.test(text);
   if (!hasDocOrScript && !hasStyleAndUi) {
-    return { text, cards };
+    return { text, cards, staticShadowCards: staticShadowCards || [] };
   }
 
   const fencedRanges = findFencedCodeRanges(text);
 
   if (fencedRanges.length === 0) {
     return {
-      text: extractTrackAFromSegment(text, cards),
+      text: extractTrackAFromSegment(text, cards, staticShadowCards),
       cards,
+      staticShadowCards: staticShadowCards || [],
     };
   }
 
@@ -479,16 +505,16 @@ export function extractBareFrontendCards(text, existingCards = null) {
   let cursor = 0;
   for (const [fStart, fEnd] of fencedRanges) {
     if (fStart > cursor) {
-      out += extractTrackAFromSegment(text.slice(cursor, fStart), cards);
+      out += extractTrackAFromSegment(text.slice(cursor, fStart), cards, staticShadowCards);
     }
     out += text.slice(fStart, fEnd);
     cursor = fEnd;
   }
   if (cursor < text.length) {
-    out += extractTrackAFromSegment(text.slice(cursor), cards);
+    out += extractTrackAFromSegment(text.slice(cursor), cards, staticShadowCards);
   }
 
-  return { text: out, cards };
+  return { text: out, cards, staticShadowCards: staticShadowCards || [] };
 }
 
 /* ==========================================================================
@@ -1751,9 +1777,29 @@ export function buildHeightMeasureScript(cardId) {
   var stableFrames = 0;
   var lastHeight = -1;
 
+  var retryTimer = 0;
+
+  function hasNonEmptyVisibleContent(body) {
+    if (!body) return false;
+    if (body.textContent && body.textContent.trim().length > 0) return true;
+    var children = body.children;
+    for (var k = 0; k < children.length; k++) {
+      var node = children[k];
+      var t = node.tagName;
+      if (t === 'SCRIPT' || t === 'STYLE' || t === 'LINK' || t === 'META' || t === 'TEMPLATE' || t === 'NOSCRIPT') {
+        continue;
+      }
+      var cs = window.getComputedStyle(node);
+      if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function computeEffectiveHeight() {
     var body = document.body;
-    if (!body) return 0;
+    if (!body) return -1;
     var bodyOffsetH = body.offsetHeight || 0;
     var bodyRect = body.getBoundingClientRect();
     var bodyStyle = window.getComputedStyle(body);
@@ -1796,11 +1842,31 @@ export function buildHeightMeasureScript(cardId) {
 
     var childHeight = maxChildBottom > 0 ? (maxChildBottom + padBottom) : 0;
     var effective = Math.max(bodyOffsetH, childHeight);
-    if (!isFinite(effective) || effective < 0) return 0;
+    if (!isFinite(effective) || effective <= 0) {
+      if (hasNonEmptyVisibleContent(body)) {
+        var fallbackScroll = Math.max(
+          body.scrollHeight || 0,
+          document.documentElement ? (document.documentElement.scrollHeight || 0) : 0
+        );
+        if (fallbackScroll > 0) {
+          return Math.min(Math.ceil(fallbackScroll), 50000);
+        }
+        // Layout not painted yet: refuse to report 0px and schedule a retry
+        if (!retryTimer) {
+          retryTimer = setTimeout(function() {
+            retryTimer = 0;
+            scheduleUpdate();
+          }, 160);
+        }
+        return -1;
+      }
+      return 0;
+    }
     return Math.min(Math.ceil(effective), 50000);
   }
 
   function postHeight(h) {
+    if (!isFinite(h) || h <= 0) return;
     try {
       window.parent.postMessage({ type: 'st-card-resize', id: CARD_ID, height: h }, '*');
     } catch (_) {}
@@ -1809,10 +1875,12 @@ export function buildHeightMeasureScript(cardId) {
   function tick() {
     rafId = 0;
     var h = computeEffectiveHeight();
-    if (h !== lastHeight) {
+    if (h > 0 && h !== lastHeight) {
       lastHeight = h;
       stableFrames = 0;
       postHeight(h);
+    } else if (h > 0) {
+      stableFrames += 1;
     } else {
       stableFrames += 1;
     }
@@ -2103,6 +2171,7 @@ export function ensureCardSandboxBridge() {
     if (!data || typeof data !== 'object') return;
 
     if (data.type === 'st-card-resize' && typeof data.id === 'string' && typeof data.height === 'number') {
+      if (!Number.isFinite(data.height) || data.height <= 0) return;
       const iframe = activeCardIframes.get(data.id);
       if (iframe && iframe.isConnected) {
         const clamped = Math.max(40, Math.min(50000, Math.ceil(data.height)));
@@ -2152,7 +2221,7 @@ function getLazyObserver() {
 }
 
 /**
- * Create a standardized sandbox iframe element with lazy srcdoc hydration.
+ * Create a standardized sandbox iframe element with DOM-property srcdoc hydration.
  */
 export function createCardIframeElement(rawHtml, context = {}) {
   ensureCardSandboxBridge();
@@ -2161,7 +2230,6 @@ export function createCardIframeElement(rawHtml, context = {}) {
   const cardId = generateCardId();
   const iframe = document.createElement('iframe');
   iframe.className = 'st-card-iframe';
-  iframe.setAttribute('loading', 'lazy');
   iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals');
   iframe.setAttribute('frameborder', '0');
   iframe.setAttribute('scrolling', 'no');

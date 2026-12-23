@@ -2335,13 +2335,14 @@ function renderReader() {
         })
       : rawFloorText;
 
-    const { html, extractedStyles, trackACards } = renderFloorMarkup(textForRender, floorMacroCtx);
+    const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(textForRender, floorMacroCtx);
     const hostEl = card.querySelector('.floor-shadow-host');
     const activeFloorVars = resolveActiveFloorVariables(floor, archive.chat_variables || null);
     const marks = mountShadowFloor(hostEl, {
       html,
       extractedStyles,
       trackACards,
+      staticShadowCards,
       globalCss,
       archiveCss,
       highlightQuery: activeHighlight,
@@ -4041,12 +4042,13 @@ function updateSandboxPreview() {
     isUser: false,
     macroCtx,
   });
-  const { html, extractedStyles, trackACards } = renderFloorMarkup(afterRegex, macroCtx);
+  const { html, extractedStyles, trackACards, staticShadowCards } = renderFloorMarkup(afterRegex, macroCtx);
   const defaultTheme = state.cssThemes.find(t => t.id === state.settings.defaultCssThemeId) || state.cssThemes[0];
   mountShadowFloor($('sandbox-preview-host'), {
     html,
     extractedStyles,
     trackACards,
+    staticShadowCards,
     globalCss: defaultTheme ? defaultTheme.css : '',
     frontendCardRenderEnabled: state.settings.frontendCardRenderEnabled !== false,
     cardContext: {
