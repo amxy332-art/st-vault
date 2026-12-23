@@ -27,6 +27,7 @@
     floatPos: null, // { edge: 'left'|'right', top: number } (also compatible with legacy { left, top })
     panelTheme: 'auto', // 'light' | 'dark' | 'auto'
     includeRegexSnapshot: true,
+    includeGlobalRegex: true,
     includePresetRegex: false,
     includeAvatarThumb: true,
     deleteAfterPush: false,
@@ -198,6 +199,9 @@
       disabled: false,
       markdownOnly: Boolean(r.markdownOnly ?? r.markdown_only),
       promptOnly: Boolean(r.promptOnly ?? r.prompt_only),
+      substituteRegex: r.substituteRegex ?? r.substitute_regex ?? 0,
+      minDepth: r.minDepth ?? r.min_depth ?? null,
+      maxDepth: r.maxDepth ?? r.max_depth ?? null,
       source: source || 'character',
     };
 
@@ -368,12 +372,16 @@
     };
   }
 
+  function isPromptOnlyRule(r) {
+    return Boolean(r && r.promptOnly === true && r.markdownOnly !== true);
+  }
+
   /**
-   * Normalize a single global/preset regex rule while preserving all original SillyTavern fields
-   * and filtering to active rules used for display rendering:
-   * `!rule.disabled && !(rule.promptOnly === true && rule.markdownOnly !== true)`.
+   * Normalize a single global/preset regex rule while preserving all original SillyTavern fields.
+   * Always skips disabled rules; optionally keeps `promptOnly` rules so the modal can display
+   * them unchecked by default with a subtle "仅提示词" badge.
    */
-  function normalizeGlobalRegexRule(r) {
+  function normalizeGlobalRegexRule(r, { allowPromptOnly = false, scope = 'global', presetName = '' } = {}) {
     if (!r || typeof r !== 'object') return null;
 
     const findRegex = r.findRegex ?? r.find_regex;
@@ -404,7 +412,7 @@
     }
 
     if (disabled) return null;
-    if (promptOnly === true && markdownOnly !== true) return null;
+    if (!allowPromptOnly && promptOnly === true && markdownOnly !== true) return null;
 
     let placement;
     if (Array.isArray(r.placement)) {
@@ -424,7 +432,7 @@
       ? [...r.trimStrings]
       : (Array.isArray(r.trim_strings) ? [...r.trim_strings] : []);
 
-    return {
+    const rule = {
       id: r.id ?? '',
       scriptName: r.scriptName ?? r.script_name ?? '',
       findRegex,
@@ -437,14 +445,39 @@
       substituteRegex: r.substituteRegex ?? r.substitute_regex ?? 0,
       minDepth: r.minDepth ?? r.min_depth ?? null,
       maxDepth: r.maxDepth ?? r.max_depth ?? null,
+      scope: scope === 'preset' ? 'preset' : 'global',
     };
+
+    if (scope === 'preset' && presetName) {
+      rule.presetName = presetName;
+    }
+    return rule;
+  }
+
+  function deduplicateGlobalRegexRules(rules) {
+    const seenIds = new Set();
+    const seenSigs = new Set();
+    const result = [];
+
+    for (const rule of rules) {
+      if (!rule || typeof rule !== 'object') continue;
+      if (rule.id && seenIds.has(rule.id)) continue;
+      const sig = `${rule.scriptName}\0${rule.findRegex}\0${rule.replaceString}\0${JSON.stringify(rule.placement)}\0${JSON.stringify(rule.trimStrings)}\0${rule.markdownOnly}\0${rule.promptOnly}\0${rule.substituteRegex}\0${rule.minDepth}\0${rule.maxDepth}`;
+      if (seenSigs.has(sig)) continue;
+
+      if (rule.id) seenIds.add(rule.id);
+      seenSigs.add(sig);
+      result.push(rule);
+    }
+
+    return result;
   }
 
   /**
-   * Collect currently active display-rendering global regexes from `ctx.extensionSettings.regex`,
-   * merged and deduplicated with any active display-rendering regexes carried by the active preset.
+   * Collect enabled global regexes strictly from `ctx.extensionSettings.regex`
+   * (with TavernHelper global scope fallback). Tags each rule with `scope: 'global'`.
    */
-  function collectActiveGlobalRegexes(ctx) {
+  function collectActiveGlobalRegexesOnly(ctx, { includePromptOnly = true } = {}) {
     const rawCandidates = [];
 
     try {
@@ -457,34 +490,42 @@
           if (Array.isArray(thGlobal)) rawCandidates.push(...thGlobal);
         } catch (_) {}
       }
-
-      const detectedPresetName = resolveActivePresetName(ctx);
-      const presetRaw = collectRawActivePresetRegexScripts(ctx, detectedPresetName);
-      if (presetRaw.length > 0) {
-        rawCandidates.push(...presetRaw);
-      }
     } catch (e) {
       console.warn('[ST Vault] Failed to read active global regexes:', e);
     }
 
-    const seenIds = new Set();
-    const seenSigs = new Set();
-    const result = [];
-
+    const normalizedList = [];
     for (const raw of rawCandidates) {
-      const rule = normalizeGlobalRegexRule(raw);
-      if (!rule) continue;
-
-      if (rule.id && seenIds.has(rule.id)) continue;
-      const sig = `${rule.scriptName}\0${rule.findRegex}\0${rule.replaceString}\0${JSON.stringify(rule.placement)}\0${JSON.stringify(rule.trimStrings)}\0${rule.markdownOnly}\0${rule.promptOnly}\0${rule.substituteRegex}\0${rule.minDepth}\0${rule.maxDepth}`;
-      if (seenSigs.has(sig)) continue;
-
-      if (rule.id) seenIds.add(rule.id);
-      seenSigs.add(sig);
-      result.push(rule);
+      const rule = normalizeGlobalRegexRule(raw, { allowPromptOnly: includePromptOnly, scope: 'global' });
+      if (rule) normalizedList.push(rule);
     }
 
-    return result;
+    return deduplicateGlobalRegexRules(normalizedList);
+  }
+
+  /**
+   * Merge user-selected global regexes (`scope: 'global'`) and preset regexes (`scope: 'preset'`)
+   * into the exported top-level `global_regexes` array with deduplication.
+   */
+  function mergeGlobalAndPresetRegexes(selectedGlobalList = [], selectedPresetList = [], activePresetName = '') {
+    const combined = [];
+
+    for (const item of selectedGlobalList || []) {
+      const rule = normalizeGlobalRegexRule(item, { allowPromptOnly: true, scope: 'global' });
+      if (rule) combined.push(rule);
+    }
+
+    for (const item of selectedPresetList || []) {
+      const presetLabel = item?.presetName || item?.group || activePresetName || '';
+      const rule = normalizeGlobalRegexRule(item, {
+        allowPromptOnly: true,
+        scope: 'preset',
+        presetName: presetLabel,
+      });
+      if (rule) combined.push(rule);
+    }
+
+    return deduplicateGlobalRegexRules(combined);
   }
 
   function makeFloorSnippet(mes) {
@@ -664,6 +705,7 @@
     targetGroup,
     selectedFloorIndices, // 0-based ascending array
     selectedRegexList,
+    selectedGlobalRegexList,
     selectedPresetRegexList,
     activePresetName,
   }) {
@@ -719,11 +761,12 @@
       return exportedMsg;
     });
 
-    const mergedRegex = finalizeRegexListForExport(
-      [...(selectedRegexList || []), ...(selectedPresetRegexList || [])],
-      charName
+    const charRegex = finalizeRegexListForExport(selectedRegexList || [], charName);
+    const globalRegexes = mergeGlobalAndPresetRegexes(
+      selectedGlobalRegexList || [],
+      selectedPresetRegexList || [],
+      activePresetName || ''
     );
-    const globalRegexes = collectActiveGlobalRegexes(ctx);
     const chatVariables = extractChatVariablesSnapshot(ctx);
 
     const payload = {
@@ -739,7 +782,7 @@
       userName,
       selectedFloors,
       messages,
-      characterRegex: mergedRegex,
+      characterRegex: charRegex,
       global_regexes: globalRegexes,
       activePresetName: activePresetName || undefined,
     };
@@ -790,19 +833,15 @@
       rememberRecentGroup(payload.targetCharacter.name, payload.targetGroup);
 
       const groupLabel = payload.targetGroup || '默认分组';
-      const charRxCount = payload.characterRegex.filter(r => r.source !== 'preset').length;
-      const presetRxCount = payload.characterRegex.filter(r => r.source === 'preset').length;
-      const globalRxCount = Array.isArray(payload.global_regexes) ? payload.global_regexes.length : 0;
-      const globalRxSuffix = globalRxCount > 0 ? `，全局正则 ${globalRxCount} 条` : '';
-      const rxSummary = (presetRxCount > 0
-        ? `正则 ${payload.characterRegex.length} 条（角色 ${charRxCount} + 预设 ${presetRxCount}）`
-        : `角色局部正则 ${charRxCount} 条`) + globalRxSuffix;
+      const charRxCount = Array.isArray(payload.characterRegex) ? payload.characterRegex.length : 0;
+      const globalAndPresetRxCount = Array.isArray(payload.global_regexes) ? payload.global_regexes.length : 0;
+      const rxSummary = `局部正则 ${charRxCount} 条 / 全局与预设正则 ${globalAndPresetRxCount} 条`;
 
       if (forceFileDownload) {
         const fname = triggerFileDownload(payload);
         notify(
           'success',
-          `已导出归档包「${fname}」（${payload.targetCharacter.name} / ${groupLabel}，${payload.messages.length} 楼，${rxSummary}）`
+          `已导出「${fname}」（${payload.targetCharacter.name} / ${groupLabel}，${payload.messages.length} 楼，${rxSummary}）`
         );
         closeArchiveModal();
         return;
@@ -831,7 +870,7 @@
         const fname = triggerFileDownload(payload);
         notify(
           'warning',
-          `直传本机 App 失败（${netErr.message || '请确认 App 内已开启本地接收端口'}），已自动回退导出文件「${fname}」`
+          `直传本机 App 失败（${netErr.message || '请确认 App 内已开启本地接收端口'}），已回退导出「${fname}」（${rxSummary}）`
         );
         closeArchiveModal();
       }
@@ -860,6 +899,7 @@
     const charName = ctx.name2 || 'Character';
     const userName = ctx.name1 || 'User';
     const capturedRegex = collectCharacterScopedRegexOnly(ctx, charName);
+    const globalRegexScripts = collectActiveGlobalRegexesOnly(ctx, { includePromptOnly: true });
     const presetRegexInfo = collectActivePresetRegex(ctx);
     const presetRegexScripts = presetRegexInfo.scripts;
     const defaultTitle = `${charName} · ${new Date().toLocaleDateString('zh-CN')}`;
@@ -878,31 +918,70 @@
 
     // Default: auto-select ONLY the latest floor (total - 1)
     const selectedSet = new Set([total - 1]);
-    const selectedRegexIdx = new Set(capturedRegex.map((_, i) => i));
-    const selectedPresetRegexIdx = new Set(presetRegexScripts.map((_, i) => i));
+    // Default check only display-rendering rules; leave promptOnly-only rules unchecked
+    const selectedRegexIdx = new Set(
+      capturedRegex.map((r, i) => (isPromptOnlyRule(r) ? -1 : i)).filter(i => i >= 0)
+    );
+    const selectedGlobalRegexIdx = new Set(
+      globalRegexScripts.map((r, i) => (isPromptOnlyRule(r) ? -1 : i)).filter(i => i >= 0)
+    );
+    const selectedPresetRegexIdx = new Set(
+      presetRegexScripts.map((r, i) => (isPromptOnlyRule(r) ? -1 : i)).filter(i => i >= 0)
+    );
+
+    const includeGlobalOnOpen = cfg.includeGlobalRegex !== false;
+    const includePresetOnOpen = Boolean(cfg.includePresetRegex);
+    let isGlobalListExpanded = true;
+    let isPresetListExpanded = false; // Default collapsed so mobile modal stays compact
 
     // Lightweight pagination window: render latest FLOOR_PAGE_SIZE floors first,
     // allow loading earlier batches or jumping directly to any floor #1..total.
     let visibleStartIdx = Math.max(0, total - FLOOR_PAGE_SIZE);
 
+    const buildRegexRowHtml = ({ r, idx, chkClass, dataAttr, checked, tagText }) => {
+      const promptOnly = isPromptOnlyRule(r);
+      const displayName = r.scriptName || '正则脚本';
+      return `
+        <label class="stv-regex-row ${promptOnly ? 'is-prompt-only' : ''}">
+          <input type="checkbox" class="${chkClass}" ${dataAttr}="${idx}" ${checked ? 'checked' : ''} />
+          <span class="stv-rx-name">${escapeHtml(displayName)}</span>
+          ${promptOnly ? '<span class="stv-rx-prompt-tag">仅提示词</span>' : ''}
+          ${tagText ? `<span class="stv-rx-group-tag">${escapeHtml(tagText)}</span>` : ''}
+        </label>
+      `;
+    };
+
     const regexHtml = capturedRegex.length > 0
-      ? capturedRegex.map((r, i) => `
-          <label class="stv-regex-row">
-            <input type="checkbox" class="stv-rx-chk" data-rx-idx="${i}" checked />
-            <span class="stv-rx-name">${escapeHtml(r.scriptName)}</span>
-            ${r.group ? `<span class="stv-rx-group-tag">${escapeHtml(r.group)}</span>` : ''}
-          </label>
-        `).join('')
+      ? capturedRegex.map((r, i) => buildRegexRowHtml({
+          r,
+          idx: i,
+          chkClass: 'stv-rx-chk',
+          dataAttr: 'data-rx-idx',
+          checked: selectedRegexIdx.has(i),
+          tagText: r.group || '',
+        })).join('')
       : `<div class="stv-regex-empty">当前角色卡未绑定启用的局部正则（已自动排除全局正则）</div>`;
 
+    const globalRegexHtml = globalRegexScripts.length > 0
+      ? globalRegexScripts.map((r, i) => buildRegexRowHtml({
+          r,
+          idx: i,
+          chkClass: 'stv-global-rx-chk',
+          dataAttr: 'data-global-rx-idx',
+          checked: selectedGlobalRegexIdx.has(i),
+          tagText: '全局',
+        })).join('')
+      : `<div class="stv-regex-empty">当前未检测到启用的全局正则</div>`;
+
     const presetRegexHtml = presetRegexScripts.length > 0
-      ? presetRegexScripts.map((r, i) => `
-          <label class="stv-regex-row">
-            <input type="checkbox" class="stv-preset-rx-chk" data-preset-rx-idx="${i}" checked />
-            <span class="stv-rx-name">${escapeHtml(r.scriptName)}</span>
-            <span class="stv-rx-group-tag">${escapeHtml(r.group || presetRegexInfo.presetName)}</span>
-          </label>
-        `).join('')
+      ? presetRegexScripts.map((r, i) => buildRegexRowHtml({
+          r,
+          idx: i,
+          chkClass: 'stv-preset-rx-chk',
+          dataAttr: 'data-preset-rx-idx',
+          checked: selectedPresetRegexIdx.has(i),
+          tagText: r.group || presetRegexInfo.presetName,
+        })).join('')
       : `<div class="stv-regex-empty">当前激活预设「${escapeHtml(presetRegexInfo.presetName)}」未检测到启用的正则脚本</div>`;
 
     backdrop.innerHTML = `
@@ -965,7 +1044,7 @@
             <div class="stv-floor-list" id="stv-m-floor-list"></div>
           </div>
 
-          <!-- Captured Character-Scoped & Active Preset Regex Summary & Checklist -->
+          <!-- Captured Character-Scoped, Global & Active Preset Regex Summary & Checklist -->
           <div class="stv-section-box">
             <div class="stv-section-bar">
               <span>角色卡局部正则：<strong>${capturedRegex.length} 条</strong>（自动归入角色分组）</span>
@@ -974,18 +1053,35 @@
                 <span>随附导入</span>
               </label>
             </div>
-            <div class="stv-regex-list" id="stv-m-rx-list" style="display:${cfg.includeRegexSnapshot ? 'flex' : 'none'};">
+            <div class="stv-regex-list ${capturedRegex.length > 5 ? 'is-capped' : ''}" id="stv-m-rx-list" style="display:${cfg.includeRegexSnapshot ? 'flex' : 'none'};">
               ${regexHtml}
             </div>
 
             <div class="stv-section-bar stv-section-subbar">
-              <span>当前预设「${escapeHtml(presetRegexInfo.presetName)}」：<strong>${presetRegexScripts.length} 条</strong></span>
-              <label class="stv-inline-check">
-                <input type="checkbox" id="stv-m-inc-preset-rx" ${cfg.includePresetRegex ? 'checked' : ''} />
-                <span>同步当前预设正则</span>
-              </label>
+              <span>全局正则：<strong>${globalRegexScripts.length} 条</strong>${globalRegexScripts.length > 0 ? '（自动归入全局分组）' : ''}</span>
+              <div class="stv-section-actions">
+                ${globalRegexScripts.length > 0 ? `<button type="button" class="stv-rx-fold-btn" id="stv-m-global-fold">收起</button>` : ''}
+                <label class="stv-inline-check">
+                  <input type="checkbox" id="stv-m-inc-global-rx" ${includeGlobalOnOpen ? 'checked' : ''} />
+                  <span>随附导入</span>
+                </label>
+              </div>
             </div>
-            <div class="stv-regex-list" id="stv-m-preset-rx-list" style="display:${cfg.includePresetRegex ? 'flex' : 'none'};">
+            <div class="stv-regex-list ${globalRegexScripts.length > 5 ? 'is-capped' : ''}" id="stv-m-global-rx-list" style="display:${includeGlobalOnOpen && isGlobalListExpanded ? 'flex' : 'none'};">
+              ${globalRegexHtml}
+            </div>
+
+            <div class="stv-section-bar stv-section-subbar">
+              <span>当前预设「${escapeHtml(presetRegexInfo.presetName)}」：<strong>${presetRegexScripts.length} 条</strong></span>
+              <div class="stv-section-actions">
+                <button type="button" class="stv-rx-fold-btn" id="stv-m-preset-fold">展开挑选</button>
+                <label class="stv-inline-check">
+                  <input type="checkbox" id="stv-m-inc-preset-rx" ${includePresetOnOpen ? 'checked' : ''} />
+                  <span>同步当前预设正则</span>
+                </label>
+              </div>
+            </div>
+            <div class="stv-regex-list ${presetRegexScripts.length > 5 ? 'is-capped' : ''}" id="stv-m-preset-rx-list" style="display:none;">
               ${presetRegexHtml}
             </div>
           </div>
@@ -1287,16 +1383,82 @@
     rxListEl.querySelectorAll('.stv-rx-chk').forEach(chk => {
       chk.addEventListener('change', () => {
         const idx = Number(chk.dataset.rxIdx);
-        if (chk.checked) selectedRegexIdx.add(idx);
-        else selectedRegexIdx.delete(idx);
+        if (chk.checked) {
+          selectedRegexIdx.add(idx);
+          if (!rxToggle.checked) {
+            rxToggle.checked = true;
+            saveSettings({ includeRegexSnapshot: true });
+            rxListEl.style.display = 'flex';
+            const drawerChk = document.getElementById('stv_inc_regex');
+            if (drawerChk) drawerChk.checked = true;
+          }
+        } else {
+          selectedRegexIdx.delete(idx);
+        }
+      });
+    });
+
+    const globalRxToggle = backdrop.querySelector('#stv-m-inc-global-rx');
+    const globalRxListEl = backdrop.querySelector('#stv-m-global-rx-list');
+    const globalFoldBtn = backdrop.querySelector('#stv-m-global-fold');
+    const syncGlobalListDisplay = () => {
+      globalRxListEl.style.display = isGlobalListExpanded ? 'flex' : 'none';
+      if (globalFoldBtn) {
+        globalFoldBtn.textContent = isGlobalListExpanded ? '收起' : '展开';
+      }
+    };
+    if (globalFoldBtn) {
+      globalFoldBtn.addEventListener('click', () => {
+        isGlobalListExpanded = !isGlobalListExpanded;
+        syncGlobalListDisplay();
+      });
+    }
+    globalRxToggle.addEventListener('change', () => {
+      saveSettings({ includeGlobalRegex: globalRxToggle.checked });
+      if (!globalRxToggle.checked) {
+        isGlobalListExpanded = false;
+      } else {
+        isGlobalListExpanded = true;
+      }
+      syncGlobalListDisplay();
+      const drawerChk = document.getElementById('stv_inc_global_regex');
+      if (drawerChk) drawerChk.checked = globalRxToggle.checked;
+    });
+
+    globalRxListEl.querySelectorAll('.stv-global-rx-chk').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const idx = Number(chk.dataset.globalRxIdx);
+        if (chk.checked) {
+          selectedGlobalRegexIdx.add(idx);
+          if (!globalRxToggle.checked) {
+            globalRxToggle.checked = true;
+            saveSettings({ includeGlobalRegex: true });
+            const drawerChk = document.getElementById('stv_inc_global_regex');
+            if (drawerChk) drawerChk.checked = true;
+          }
+        } else {
+          selectedGlobalRegexIdx.delete(idx);
+        }
       });
     });
 
     const presetRxToggle = backdrop.querySelector('#stv-m-inc-preset-rx');
     const presetRxListEl = backdrop.querySelector('#stv-m-preset-rx-list');
+    const presetFoldBtn = backdrop.querySelector('#stv-m-preset-fold');
+    const syncPresetListDisplay = () => {
+      presetRxListEl.style.display = isPresetListExpanded ? 'flex' : 'none';
+      if (presetFoldBtn) {
+        presetFoldBtn.textContent = isPresetListExpanded ? '收起' : '展开挑选';
+      }
+    };
+    if (presetFoldBtn) {
+      presetFoldBtn.addEventListener('click', () => {
+        isPresetListExpanded = !isPresetListExpanded;
+        syncPresetListDisplay();
+      });
+    }
     presetRxToggle.addEventListener('change', () => {
       saveSettings({ includePresetRegex: presetRxToggle.checked });
-      presetRxListEl.style.display = presetRxToggle.checked ? 'flex' : 'none';
       const drawerChk = document.getElementById('stv_inc_preset_regex');
       if (drawerChk) drawerChk.checked = presetRxToggle.checked;
     });
@@ -1304,8 +1466,17 @@
     presetRxListEl.querySelectorAll('.stv-preset-rx-chk').forEach(chk => {
       chk.addEventListener('change', () => {
         const idx = Number(chk.dataset.presetRxIdx);
-        if (chk.checked) selectedPresetRegexIdx.add(idx);
-        else selectedPresetRegexIdx.delete(idx);
+        if (chk.checked) {
+          selectedPresetRegexIdx.add(idx);
+          if (!presetRxToggle.checked) {
+            presetRxToggle.checked = true;
+            saveSettings({ includePresetRegex: true });
+            const drawerChk = document.getElementById('stv_inc_preset_regex');
+            if (drawerChk) drawerChk.checked = true;
+          }
+        } else {
+          selectedPresetRegexIdx.delete(idx);
+        }
       });
     });
 
@@ -1317,6 +1488,9 @@
       selectedFloorIndices: Array.from(selectedSet),
       selectedRegexList: rxToggle.checked
         ? capturedRegex.filter((_, i) => selectedRegexIdx.has(i))
+        : [],
+      selectedGlobalRegexList: globalRxToggle.checked
+        ? globalRegexScripts.filter((_, i) => selectedGlobalRegexIdx.has(i))
         : [],
       selectedPresetRegexList: presetRxToggle.checked
         ? presetRegexScripts.filter((_, i) => selectedPresetRegexIdx.has(i))
@@ -1518,8 +1692,12 @@
               <span>默认随附当前角色卡局部正则（自动归入角色分组）</span>
             </label>
             <label class="checkbox_label">
+              <input id="stv_inc_global_regex" type="checkbox" ${cfg.includeGlobalRegex !== false ? 'checked' : ''} />
+              <span>默认随附当前全局正则（可在导出面板逐条勾选）</span>
+            </label>
+            <label class="checkbox_label">
               <input id="stv_inc_preset_regex" type="checkbox" ${cfg.includePresetRegex ? 'checked' : ''} />
-              <span>默认同步当前激活预设正则（归入对应预设名称分组）</span>
+              <span>默认同步当前激活预设正则（可在导出面板展开挑选）</span>
             </label>
             <label class="checkbox_label">
               <input id="stv_inc_avatar" type="checkbox" ${cfg.includeAvatarThumb ? 'checked' : ''} />
@@ -1548,6 +1726,7 @@
       wrapper.querySelector('#stv_endpoint').addEventListener('change', e => saveSettings({ endpoint: e.target.value.trim() }));
       wrapper.querySelector('#stv_default_group').addEventListener('change', e => saveSettings({ defaultGroup: e.target.value.trim() }));
       wrapper.querySelector('#stv_inc_regex').addEventListener('change', e => saveSettings({ includeRegexSnapshot: e.target.checked }));
+      wrapper.querySelector('#stv_inc_global_regex').addEventListener('change', e => saveSettings({ includeGlobalRegex: e.target.checked }));
       wrapper.querySelector('#stv_inc_preset_regex').addEventListener('change', e => saveSettings({ includePresetRegex: e.target.checked }));
       wrapper.querySelector('#stv_inc_avatar').addEventListener('change', e => saveSettings({ includeAvatarThumb: e.target.checked }));
       wrapper.querySelector('#stv_del_after').addEventListener('change', e => saveSettings({ deleteAfterPush: e.target.checked }));
