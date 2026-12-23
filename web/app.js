@@ -1533,15 +1533,16 @@ async function copyFloorByNumber(oneBased) {
 }
 
 /* -------------------- Modal Helper -------------------- */
-function openModal({ title, bodyHtml, footerButtons = [] }) {
+function openModal({ title, bodyHtml, footerButtons = [], footerClassName = '' }) {
   $('modal-title').textContent = title;
   $('modal-body').innerHTML = bodyHtml;
   const footer = $('modal-footer');
+  footer.className = footerClassName ? `modal-footer ${footerClassName}` : 'modal-footer';
   footer.innerHTML = '';
   for (const btnCfg of footerButtons) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = `btn ${btnCfg.className || ''}`;
+    b.className = `btn ${btnCfg.className || ''}`.trim();
     b.textContent = btnCfg.label;
     b.addEventListener('click', () => btnCfg.onClick());
     footer.appendChild(b);
@@ -2450,7 +2451,6 @@ function renderReader() {
         } else if (act === 'view-raw') {
           openEditFloorModal(archive, floor, idx);
         } else if (act === 'del-floor') {
-          const speakerLabel = floor.name || (floor.is_user ? archive.userName : archive.charName) || '未命名';
           const deleteWholeFloor = async () => {
             archive.messages.splice(idx, 1);
             archive.updatedAt = Date.now();
@@ -2466,18 +2466,15 @@ function renderReader() {
             openModal({
               title: `删除第 #${idx + 1} 楼`,
               bodyHtml: `
-                <p style="margin:0; font-size:13.5px; line-height:1.65; color:var(--text-primary);">
-                  第 #${idx + 1} 楼（${escapeHtml(speakerLabel)}）共有 <strong>${totalPages}</strong> 个滑动版本，当前位于第 <strong>${pageNum}/${totalPages}</strong> 页。请选择删除范围（删除后无法恢复）：
+                <p class="modal-delete-copy">
+                  当前位于第 <strong>${pageNum}/${totalPages}</strong> 页（共 ${totalPages} 个滑动），删除后无法恢复。
                 </p>
               `,
+              footerClassName: 'modal-footer-grid-2',
               footerButtons: [
                 {
-                  label: '取消',
-                  onClick: () => closeModal(),
-                },
-                {
-                  label: `仅删除当前滑动 (第 ${pageNum}/${totalPages} 页)`,
-                  className: 'btn-primary',
+                  label: '仅删当前页',
+                  className: 'btn-swipe-del-soft',
                   onClick: async () => {
                     closeModal();
                     const res = deleteFloorSwipeAt(floor, swipeIdx);
@@ -2491,7 +2488,7 @@ function renderReader() {
                 },
                 {
                   label: '删除整层楼',
-                  className: 'btn-danger',
+                  className: 'btn-danger-solid',
                   onClick: async () => {
                     closeModal();
                     await deleteWholeFloor();
@@ -2500,11 +2497,24 @@ function renderReader() {
               ],
             });
           } else {
-            openDangerConfirmModal({
-              title: '确认删除该楼层？',
-              message: `确认删除第 #${idx + 1} 楼（${speakerLabel}）吗？删除后无法恢复。`,
-              confirmLabel: '确认删除',
-              onConfirm: deleteWholeFloor,
+            openModal({
+              title: `删除第 #${idx + 1} 楼`,
+              bodyHtml: `
+                <p class="modal-delete-copy">
+                  确定删除该楼层？删除后无法恢复。
+                </p>
+              `,
+              footerClassName: 'modal-footer-single',
+              footerButtons: [
+                {
+                  label: '删除整层楼',
+                  className: 'btn-danger-solid',
+                  onClick: async () => {
+                    closeModal();
+                    await deleteWholeFloor();
+                  },
+                },
+              ],
             });
           }
         }
@@ -4364,6 +4374,13 @@ async function initApp() {
   $('modal-close-btn').addEventListener('click', closeModal);
   $('modal-backdrop').addEventListener('click', (e) => {
     if (e.target === $('modal-backdrop')) closeModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (document.getElementById('stacked-confirm-backdrop')) return;
+    if ($('modal-backdrop').classList.contains('open')) {
+      closeModal();
+    }
   });
 
   // Mobile Back button in Library

@@ -1498,6 +1498,77 @@ body.reader-paper-texture:not(.reader-has-bg-image) .reader-bg-layer {
   gap: 8px;
 }
 
+.modal-delete-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+.modal-footer.modal-footer-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  width: 100%;
+  padding: 14px 18px;
+}
+
+.modal-footer.modal-footer-single {
+  display: flex;
+  justify-content: flex-end;
+  padding: 14px 18px;
+}
+
+.modal-footer.modal-footer-grid-2 .btn,
+.modal-footer.modal-footer-single .btn {
+  height: 39px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  font-size: 13.5px;
+  border-radius: 8px;
+}
+
+.modal-footer.modal-footer-single .btn {
+  width: 100%;
+}
+
+.btn-swipe-del-soft {
+  background: var(--bg-elevated, var(--bg-app));
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  font-weight: 500;
+}
+
+.btn-swipe-del-soft:hover {
+  background: var(--bg-hover, rgba(128, 128, 138, 0.14));
+  border-color: var(--border-strong);
+}
+
+.btn-danger-solid {
+  background: #a1433d;
+  color: #f8f4f0;
+  border: 1px solid #8f3934;
+  font-weight: 600;
+}
+
+.btn-danger-solid:hover {
+  background: #8f3934;
+  border-color: #7d302c;
+}
+
+[data-theme="dark"] .btn-danger-solid {
+  background: #8e3b36;
+  color: #f5efeb;
+  border-color: #a14a44;
+}
+
+[data-theme="dark"] .btn-danger-solid:hover {
+  background: #9f443e;
+  border-color: #b2544d;
+}
+
 /* Toast Notification */
 .toast-stack {
   position: fixed;
